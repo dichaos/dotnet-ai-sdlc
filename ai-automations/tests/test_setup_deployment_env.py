@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -125,17 +126,23 @@ class TestSetupDeploymentEnvironment(unittest.TestCase):
             root = Path(tmp)
             dep_dir = root / "deployments" / "deploy"
             dep_dir.mkdir(parents=True)
-            for fname in ("deploy.sh", "deploy.config.json", "generate-production-config.py"):
+            for fname in ("deploy.sh", "deploy.ps1", "deploy.config.json", "generate-production-config.py"):
                 (dep_dir / fname).write_text((KIT_ROOT / "deployments" / "deploy" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+            env = {**os.environ, "PYTHON_BIN": sys.executable}
+            if sys.platform == "win32":
+                cmd = ["pwsh", "-NoProfile", "-File", str(dep_dir / "deploy.ps1"), "-Target", "remote"]
+            else:
+                cmd = ["bash", str(dep_dir / "deploy.sh"), "remote"]
             proc = subprocess.run(
-                ["bash", str(dep_dir / "deploy.sh"), "remote"],
+                cmd,
                 cwd=root,
+                env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=15,
             )
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("setup-deployment-env", proc.stderr)
+            self.assertIn("setup-deployment-env", (proc.stderr or "") + (proc.stdout or ""))
 
     def test_observability_dashboards_valid_json_and_zero_leaks_or_migrations(self) -> None:
         dash_dir = KIT_ROOT / "ai-automations" / "observability" / "grafana" / "dashboards"

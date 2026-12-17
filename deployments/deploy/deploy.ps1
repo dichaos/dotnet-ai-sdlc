@@ -40,7 +40,7 @@ $ObsComposeRel = Get-Field "observability_compose_file" "ai-automations\observab
 $HealthUrl = Get-Field "health_url" "http://localhost:5000/health"
 $PythonExe = if (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" } else { "python" }
 
-if (-not $Provider) {
+if (-not $Provider -or ($EffTarget -eq "remote" -and $Provider -eq "docker-compose-local")) {
     if ($EffTarget -eq "local") { $Provider = "docker-compose-local" }
     elseif ($DeployCmd) { $Provider = "custom-command" }
     else { $Provider = "docker-compose-ssh" }
@@ -86,15 +86,16 @@ if ($EffTarget -eq "local" -and $Provider -eq "docker-compose-local") {
 # Pluggable Cloud / Higher-Environment Provider (GCP, AWS, Azure, K8s/Helm, Terraform/Pulumi, Custom)
 if ($Provider -ne "docker-compose-ssh" -or $DeployCmd) {
     if (-not $DeployCmd) {
-        throw "Higher-environment provider '$Provider' (target='$EffTarget') requires 'deploy_command' in $ConfigPath. See docs/CLOUD_AND_HIGHER_ENV_DEPLOYMENT.md."
+        throw "Higher-environment provider '$Provider' (target='$EffTarget') requires 'deploy_command' in $ConfigPath. Run setup-deployment-env or see docs/CLOUD_AND_HIGHER_ENV_DEPLOYMENT.md."
     }
     Push-Location $RepoRoot
     try {
         $env:DEPLOY_TARGET = $EffTarget
         $env:DEPLOY_PROVIDER = $Provider
         $env:PROJECT_NAME = Get-Field "project_name" "DotNetApp"
+        $global:LASTEXITCODE = 0
         Invoke-Expression $DeployCmd
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally {
         Pop-Location
     }

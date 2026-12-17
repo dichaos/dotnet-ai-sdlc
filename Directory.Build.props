@@ -5,6 +5,8 @@
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <AnalysisLevel>latest</AnalysisLevel>
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <!-- Required by Roslyn on .NET 8+ for EnforceCodeStyleInBuild + IDE0005 (CS1591 stays suppressed below) -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <!-- SOLID (CA1501/CA1502/CA1506) & IDisposable leak (CA1001) rules remain ACTIVE -->
     <NoWarn>$(NoWarn);CS1591;CA1000;CA1002;CA1036;CA1068;CA1805;CA1806;CA1826;CA1835;CA1847;CA1848;CA1852;CA1859;CA1861;CA1862;CA1873;CA1877;SYSLIB1045</NoWarn>
     <!-- Lock deterministic NuGet dependency graphs for OSV-Scanner, Syft SBOM & Transitive License checks -->

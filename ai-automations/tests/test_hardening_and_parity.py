@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -406,28 +407,42 @@ class TestPrincipalHardening(unittest.TestCase):
             root = Path(tmp)
             dep_dir = root / "deployments" / "deploy"
             dep_dir.mkdir(parents=True)
-            (dep_dir / "deploy.sh").write_text(
-                (KIT_ROOT / "deployments" / "deploy" / "deploy.sh").read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
+            for fname in ("deploy.sh", "deploy.ps1"):
+                (dep_dir / fname).write_text(
+                    (KIT_ROOT / "deployments" / "deploy" / fname).read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
             disc = discover_project_topology(root)
+            is_win = sys.platform == "win32"
+            deploy_cmd = (
+                'Set-Content -Path cloud-deploy.marker -Value ("DEPLOYED:" + $env:DEPLOY_TARGET + ":" + $env:DEPLOY_PROVIDER)'
+                if is_win
+                else "echo DEPLOYED:$DEPLOY_TARGET:$DEPLOY_PROVIDER > cloud-deploy.marker"
+            )
             apply_configuration(
                 repo_root=root,
                 discovery=disc,
                 project_name="CloudApi",
                 deploy_target="staging",
                 deploy_provider="gcp-cloud-run",
-                deploy_command="echo DEPLOYED:$DEPLOY_TARGET:$DEPLOY_PROVIDER > cloud-deploy.marker",
+                deploy_command=deploy_cmd,
                 env_name="staging",
             )
+            env = {**os.environ, "PYTHON_BIN": sys.executable}
+            staging_cmd = (
+                ["pwsh", "-NoProfile", "-File", str(dep_dir / "deploy.ps1"), "-Target", "staging"]
+                if is_win
+                else ["bash", str(dep_dir / "deploy.sh"), "staging"]
+            )
             proc = subprocess.run(
-                ["bash", str(dep_dir / "deploy.sh"), "staging"],
+                staging_cmd,
                 cwd=root,
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
             self.assertEqual((root / "cloud-deploy.marker").read_text(encoding="utf-8").strip(), "DEPLOYED:staging:gcp-cloud-run")
 
             # Missing deploy_command on cloud provider must fail with actionable hint
@@ -440,15 +455,21 @@ class TestPrincipalHardening(unittest.TestCase):
                 deploy_command="",
                 env_name="prod",
             )
+            prod_cmd = (
+                ["pwsh", "-NoProfile", "-File", str(dep_dir / "deploy.ps1"), "-Target", "prod"]
+                if is_win
+                else ["bash", str(dep_dir / "deploy.sh"), "prod"]
+            )
             proc_fail = subprocess.run(
-                ["bash", str(dep_dir / "deploy.sh"), "prod"],
+                prod_cmd,
                 cwd=root,
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
             self.assertNotEqual(proc_fail.returncode, 0)
-            self.assertIn("CLOUD_AND_HIGHER_ENV_DEPLOYMENT.md", proc_fail.stderr)
+            self.assertIn("CLOUD_AND_HIGHER_ENV_DEPLOYMENT.md", (proc_fail.stderr or "") + (proc_fail.stdout or ""))
 
 
 if __name__ == "__main__":

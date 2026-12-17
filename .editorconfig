@@ -88,16 +88,19 @@ dotnet_analyzer_diagnostic.category-Maintainability.severity = warning
 dotnet_analyzer_diagnostic.category-Performance.severity = warning
 
 # Calibrate noisy, EF-Core-incompatible, DTO-incompatible, and micro-opt rules to suggestion/none
-# so TreatWarningsAsErrors=true strictly blocks real compiler, nullability, NuGet, and SOLID defects.
+# so TreatWarningsAsErrors=true strictly blocks real compiler, nullability, NuGet, and SOLID/IDisposable defects.
+# (CA1001, CA1501, CA1502, CA1506 remain active warnings matching Directory.Build.props.)
 dotnet_diagnostic.CS1591.severity = none
+dotnet_diagnostic.IDE0008.severity = suggestion
+dotnet_diagnostic.IDE0046.severity = suggestion
+dotnet_diagnostic.IDE0058.severity = suggestion
+csharp_style_var_for_built_in_types = true:suggestion
+csharp_style_var_when_type_is_apparent = true:suggestion
+csharp_style_var_elsewhere = true:suggestion
 dotnet_diagnostic.CA1000.severity = suggestion
-dotnet_diagnostic.CA1001.severity = suggestion
 dotnet_diagnostic.CA1002.severity = suggestion
 dotnet_diagnostic.CA1036.severity = suggestion
 dotnet_diagnostic.CA1068.severity = suggestion
-dotnet_diagnostic.CA1501.severity = suggestion
-dotnet_diagnostic.CA1502.severity = suggestion
-dotnet_diagnostic.CA1506.severity = suggestion
 dotnet_diagnostic.CA1805.severity = suggestion
 dotnet_diagnostic.CA1806.severity = suggestion
 dotnet_diagnostic.CA1826.severity = suggestion

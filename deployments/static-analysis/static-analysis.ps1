@@ -57,7 +57,7 @@ if ($SlnRel -and (Test-Path (Join-Path $RepoRoot $SlnRel))) {
         --collect:"XPlat Code Coverage" `
         --settings (Join-Path $ScriptDir "coverlet.runsettings") `
         --results-directory (Join-Path $ReportDir "coverage") `
-        --logger "trx;LogFileName=test-results.trx"
+        --logger "trx;LogFilePrefix=test-results"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[3/4] Enforcing per-assembly Cobertura line & branch coverage gate..."

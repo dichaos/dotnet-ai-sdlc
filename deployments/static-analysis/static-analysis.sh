@@ -59,7 +59,7 @@ if [ -n "$SLN_REL" ] && [ -f "$REPO_ROOT/$SLN_REL" ]; then
     --collect:"XPlat Code Coverage" \
     --settings "$RUNSETTINGS" \
     --results-directory "$REPORT_DIR/coverage" \
-    --logger "trx;LogFileName=test-results.trx"
+    --logger "trx;LogFilePrefix=test-results"
 
   echo "[3/4] Enforcing per-assembly Cobertura line & branch coverage gate..."
   "$PYTHON_BIN" "$SCRIPT_DIR/check-coverage.py" \

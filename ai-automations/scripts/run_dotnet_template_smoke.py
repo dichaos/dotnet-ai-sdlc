@@ -39,7 +39,7 @@ def run_smoke_test(kit_root: Path) -> int:
     kit_root = kit_root.resolve()
     dotnet_bin = shutil.which("dotnet")
     if not dotnet_bin:
-        print("[SKIP] dotnet SDK not installed on PATH — cannot run .NET smoke test.", file=sys.stderr)
+        print("[SKIP] dotnet SDK not installed on PATH -- cannot run .NET smoke test.", file=sys.stderr)
         return 0
 
     with tempfile.TemporaryDirectory(prefix="dotnet-ai-sdlc-smoke-") as tmp:
@@ -51,9 +51,9 @@ def run_smoke_test(kit_root: Path) -> int:
         print(f"[SMOKE] Scaffolding ephemeral .NET solution in {work} ...")
         _run([dotnet_bin, "new", "sln", "-n", "SmokeApp"], cwd=work)
         sln_file = "SmokeApp.slnx" if (work / "SmokeApp.slnx").is_file() else "SmokeApp.sln"
-        _run([dotnet_bin, "new", "classlib", "-n", "SmokeApp.Domain", "-o", "src/SmokeApp.Domain"], cwd=work)
-        _run([dotnet_bin, "new", "xunit", "-n", "SmokeApp.UnitTests", "-o", "tests/SmokeApp.UnitTests"], cwd=work)
-        _run([dotnet_bin, "new", "xunit", "-n", "SmokeApp.Architecture.Tests", "-o", "tests/SmokeApp.Architecture.Tests"], cwd=work)
+        _run([dotnet_bin, "new", "classlib", "--no-restore", "-n", "SmokeApp.Domain", "-o", "src/SmokeApp.Domain"], cwd=work)
+        _run([dotnet_bin, "new", "xunit", "--no-restore", "-n", "SmokeApp.UnitTests", "-o", "tests/SmokeApp.UnitTests"], cwd=work)
+        _run([dotnet_bin, "new", "xunit", "--no-restore", "-n", "SmokeApp.Architecture.Tests", "-o", "tests/SmokeApp.Architecture.Tests"], cwd=work)
 
         _run([dotnet_bin, "sln", sln_file, "add", "src/SmokeApp.Domain/SmokeApp.Domain.csproj"], cwd=work)
         _run([dotnet_bin, "sln", sln_file, "add", "tests/SmokeApp.UnitTests/SmokeApp.UnitTests.csproj"], cwd=work)
@@ -67,9 +67,7 @@ def run_smoke_test(kit_root: Path) -> int:
         (work / "tests" / "SmokeApp.Architecture.Tests" / "UnitTest1.cs").unlink(missing_ok=True)
 
         (work / "src" / "SmokeApp.Domain" / "PricingPolicy.cs").write_text(
-            """using System;
-
-namespace SmokeApp.Domain;
+            """namespace SmokeApp.Domain;
 
 public sealed class PricingPolicy
 {
@@ -80,7 +78,7 @@ public sealed class PricingPolicy
             throw new ArgumentOutOfRangeException(nameof(subtotal), "Subtotal must be non-negative.");
         }
 
-        if (discountPercent < 0m || discountPercent > 50m)
+        if (discountPercent is < 0m or > 50m)
         {
             throw new ArgumentOutOfRangeException(nameof(discountPercent), "Discount must be between 0 and 50.");
         }
@@ -93,9 +91,7 @@ public sealed class PricingPolicy
         )
 
         (work / "tests" / "SmokeApp.UnitTests" / "PricingPolicyTests.cs").write_text(
-            """using System;
-using SmokeApp.Domain;
-using Xunit;
+            """using SmokeApp.Domain;
 
 namespace SmokeApp.UnitTests;
 
@@ -129,10 +125,7 @@ public sealed class PricingPolicyTests
         )
 
         (work / "tests" / "SmokeApp.Architecture.Tests" / "DomainArchitectureTests.cs").write_text(
-            """using System;
-using System.Linq;
-using SmokeApp.Domain;
-using Xunit;
+            """using SmokeApp.Domain;
 
 namespace SmokeApp.Architecture.Tests;
 
@@ -146,7 +139,7 @@ public sealed class DomainArchitectureTests
         Assert.NotEmpty(referenced);
 
         var hasForbidden = referenced.Any(a =>
-            a.Name != null && (
+            a.Name is not null && (
                 a.Name.Contains("EntityFramework", StringComparison.OrdinalIgnoreCase) ||
                 a.Name.Contains("AspNetCore", StringComparison.OrdinalIgnoreCase)));
 

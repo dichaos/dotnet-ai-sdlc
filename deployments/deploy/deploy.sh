@@ -10,7 +10,21 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DEPLOY_CFG="$SCRIPT_DIR/deploy.config.json"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
+if [ -z "${PYTHON_BIN:-}" ]; then
+  if command -v python3 >/dev/null 2>&1 && python3 -c "pass" >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+  else
+    PYTHON_BIN="python"
+  fi
+fi
+
+# Translate MSYS2/Git-Bash POSIX paths (/c/...) for native Windows Python if cygpath is present
+PY_DEPLOY_CFG="$DEPLOY_CFG"
+PY_SCRIPT_DIR="$SCRIPT_DIR"
+if command -v cygpath >/dev/null 2>&1; then
+  PY_DEPLOY_CFG="$(cygpath -m "$DEPLOY_CFG")"
+  PY_SCRIPT_DIR="$(cygpath -m "$SCRIPT_DIR")"
+fi
 
 TARGET_OVERRIDE="${1:-}"
 
@@ -33,7 +47,7 @@ if isinstance(env_obj, dict) and field in env_obj and env_obj[field] not in (Non
 else:
     val = cfg.get(field, default)
     print(default if val is None else val)
-' "$DEPLOY_CFG" "$TARGET_OVERRIDE" "$1" "${2:-}"
+' "$PY_DEPLOY_CFG" "$TARGET_OVERRIDE" "$1" "${2:-}"
 }
 
 PROJECT_NAME="$(read_env_field project_name DotNetApp)"
@@ -51,7 +65,7 @@ HEALTH_URL="$(read_env_field health_url http://localhost:5000/health)"
 DEPLOY_USE_PREBUILT="${DEPLOY_USE_PREBUILT:-false}"
 DEPLOY_IMAGE_TAG="${DEPLOY_IMAGE_TAG:-$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo latest)}"
 
-if [ -z "$DEPLOY_PROVIDER" ]; then
+if [ -z "$DEPLOY_PROVIDER" ] || { [ "$DEPLOY_TARGET" = "remote" ] && [ "$DEPLOY_PROVIDER" = "docker-compose-local" ]; }; then
   if [ "$DEPLOY_TARGET" = "local" ]; then
     DEPLOY_PROVIDER="docker-compose-local"
   elif [ -n "$DEPLOY_COMMAND" ]; then
@@ -136,7 +150,7 @@ if [ -z "$TARGET_HOST" ] || [ "$TARGET_HOST" = "localhost" ] || [ -z "$SSH_USER"
   exit 1
 fi
 
-"$PYTHON_BIN" "$SCRIPT_DIR/generate-production-config.py" --deploy-config "$DEPLOY_CFG" --output "$SCRIPT_DIR/production-config.json"
+"$PYTHON_BIN" "$PY_SCRIPT_DIR/generate-production-config.py" --deploy-config "$PY_DEPLOY_CFG" --output "$PY_SCRIPT_DIR/production-config.json"
 
 SSH_OPTS=(-p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
 Q_REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")"

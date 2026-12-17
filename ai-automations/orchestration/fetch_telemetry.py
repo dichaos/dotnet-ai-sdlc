@@ -75,8 +75,10 @@ def resolve_window(state: Dict[str, Any], default_lookback_minutes: int = 30) ->
 
 
 def http_get_json(url: str, timeout: int = 6) -> Any:
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(f"Unsupported URL scheme: {url}")
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
         return json.loads(resp.read().decode("utf-8"))
 
 

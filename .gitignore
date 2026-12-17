@@ -8,6 +8,8 @@ env/
 venv/
 node_modules/
 reports/
+deployments/reports/20*/
+deployments/reports/latest-release.html
 temp_*.html
 .DS_Store
 Thumbs.db

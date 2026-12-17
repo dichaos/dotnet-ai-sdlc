@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -210,7 +211,7 @@ def run_sca(
             result["passed"] = False
 
     if sca_cmd:
-        custom_res = subprocess.run(sca_cmd, shell=True, cwd=repo_root, capture_output=True, text=True)
+        custom_res = subprocess.run(shlex.split(sca_cmd), cwd=repo_root, capture_output=True, text=True)
         custom_passed = custom_res.returncode == 0
         result["custom_audit"] = {
             "skipped": False,

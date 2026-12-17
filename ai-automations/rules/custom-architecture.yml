@@ -7,13 +7,11 @@ rules:
     paths:
       include:
         - "**/Domain/**"
-        - "*.Domain/**"
+        - "**/*.Domain/**"
     message: >-
       Clean Architecture Violation: Domain layer files MUST remain persistence-agnostic and must not
       import Microsoft.EntityFrameworkCore or Microsoft.AspNetCore.
-    pattern-either:
-      - pattern: using Microsoft.EntityFrameworkCore;
-      - pattern: using Microsoft.AspNetCore...;
+    pattern-regex: "using\\s+Microsoft\\.(EntityFrameworkCore|AspNetCore)\\b"
 
   - id: dotnet-banned-specflow
     languages: [csharp]
@@ -46,6 +44,11 @@ rules:
   - id: unauthenticated-state-mutation-route
     languages: [generic]
     severity: ERROR
+    paths:
+      include:
+        - "**/*.cs"
+        - "**/*.ts"
+        - "**/*.tsx"
     message: >-
       Security Violation: State-mutating HTTP routes (POST/PUT/DELETE under /api/) MUST enforce
       explicit authorization attributes ([Authorize]) or RequireAuthorization() unless marked [AllowAnonymous].

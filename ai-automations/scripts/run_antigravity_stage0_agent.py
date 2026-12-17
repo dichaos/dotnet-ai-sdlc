@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -106,7 +107,7 @@ def dispatch_stage0(repo_root: Path, role: str, prompt_path: Path, report_path: 
 
     if mode == "custom" and custom_cmd:
         prompt_text = prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else ""
-        proc = subprocess.run(custom_cmd, shell=True, cwd=repo_root, input=prompt_text, capture_output=True, text=True)
+        proc = subprocess.run(shlex.split(custom_cmd), cwd=repo_root, input=prompt_text, capture_output=True, text=True)
         report_path.write_text(proc.stdout or proc.stderr, encoding="utf-8")
         if proc.returncode == 0:
             return 0

@@ -18,6 +18,7 @@ import glob
 import hashlib
 import json
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -341,7 +342,7 @@ def run_evaluation(
 
     # 4. Compile check (enforces zero warnings via Directory.Build.props / -warnaserror)
     if build_cmd:
-        build_res = subprocess.run(build_cmd, shell=True, cwd=repo_root, capture_output=True, text=True)
+        build_res = subprocess.run(shlex.split(build_cmd), cwd=repo_root, capture_output=True, text=True)
         report["build_output"] = (build_res.stdout + "\n" + build_res.stderr)[-2000:].strip()
         if build_res.returncode != 0:
             report["build_passed"] = False
@@ -349,7 +350,7 @@ def run_evaluation(
 
     # 5. Targeted Feature-level BDD / unit test execution
     if test_cmd:
-        test_res = subprocess.run(test_cmd, shell=True, cwd=repo_root, capture_output=True, text=True)
+        test_res = subprocess.run(shlex.split(test_cmd), cwd=repo_root, capture_output=True, text=True)
         report["test_output"] = (test_res.stdout + "\n" + test_res.stderr)[-2500:].strip()
         if test_res.returncode != 0:
             report["tests_passed"] = False
@@ -357,7 +358,7 @@ def run_evaluation(
 
     # 6. Full repository regression test suite
     if full_test_cmd:
-        full_res = subprocess.run(full_test_cmd, shell=True, cwd=repo_root, capture_output=True, text=True)
+        full_res = subprocess.run(shlex.split(full_test_cmd), cwd=repo_root, capture_output=True, text=True)
         report["full_suite_output"] = (full_res.stdout + "\n" + full_res.stderr)[-2500:].strip()
         if full_res.returncode != 0:
             report["full_suite_passed"] = False

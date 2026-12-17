@@ -1,5 +1,6 @@
 # Core dotnet-ai-sdlc (.NET Edition) Python runtime dependencies
-mcp>=1.2.0
+mcp>=2.3.0
+python-multipart>=0.0.22
 scikit-learn>=1.5.0
 tree-sitter>=0.23.0
 tree-sitter-c-sharp>=0.23.0

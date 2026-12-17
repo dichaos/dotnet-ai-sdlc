@@ -11,7 +11,8 @@ Built specifically for **Google Antigravity**, this 100% free open-source **AI-S
   - [Execution Modes: Pipeline vs. Manual vs. Antigravity Scheduled Automations](#execution-modes-pipeline-vs-manual-vs-antigravity-scheduled-automations)
 - [4. Open-Source `.NET` DevSecOps & Observability Stack](#4-open-source-net-devsecops--observability-stack)
 - [5. How to Set Up a New or Existing `.NET` Project](#5-how-to-set-up-a-new-or-existing-net-project)
-- [6. Running Kit Verification Tests](#6-running-kit-verification-tests)
+- [6. How to Use This with Your Antigravity Agents](#6-how-to-use-this-with-your-antigravity-agents)
+- [7. Running Kit Verification Tests](#7-running-kit-verification-tests)
 
 ---
 
@@ -197,7 +198,73 @@ Open **`deployments/reports/latest-release.html`** to inspect test pyramid tiers
 
 ---
 
-## 6. Running Kit Verification Tests
+## 6. How to Use This with Your Antigravity Agents
+
+Once installed or cloned, Antigravity automatically loads `GEMINI.md`, `.agents/rules/mandatory-ai-sdlc.md`, all 7 skills under `.agents/skills/`, all 9 agents under `.agents/agents/`, the PreToolUse AST hook (`.agents/hooks.json`), and the `codebase-rag` MCP server.
+
+### 6.1 Run a Feature or Bug Through the Full AI-SDLC (`ai-sdlc`)
+Write a short plain-English spec (e.g., `MyFeature.md`) and tell Antigravity:
+```text
+Use MyFeature.md through my AI-SDLC
+```
+*(Because `.agents/rules/mandatory-ai-sdlc.md` is `always_on`, even plain requests like `"Add cursor pagination to GET /api/orders"` automatically follow the same gated pipeline.)*
+
+What happens next:
+1. **Human Gate 0**: Antigravity grounds against `docs/PRD.md`, `docs/AI_ARCHITECTURE.md`, and `codebase-rag`, drafts/updates an ADR in `docs/adr/`, opens it in the side panel, and **stops for your approval** (`approve` or request changes).
+2. **Human Gate 1**: `QA-spec-agent` proposes the full **4-Tier Test Pyramid** (Unit, Integration, Architecture, and Reqnroll `.feature` BDD scenarios) and **stops for your approval**. Once approved, `triad_evaluator.py` SHA-256 locks both the `.feature` file and `.agents/triad-gate1-plan.json`.
+3. **Bounded Dev Triad (Max 5 Cycles)**: Runs Enricher -> AST-Guarded Fixer -> Deterministic Evaluator (`dotnet build -p:TreatWarningsAsErrors=true` + full suite) -> Security Gate (`Opengrep`, `DevSkim`, `Gitleaks`, `OSV-Scanner`, `Syft/Grype`, License Check, Coverage `>= 90%`).
+4. **Human Gate 2**: Presents the verified `git diff` and `deployments/reports/latest-release.html` and **stops for your sign-off** before committing, pushing, or deploying.
+
+### 6.2 Call the Autonomous Dev Triad Directly (`dev-triad`)
+When you already have an approved ADR or backlog item and want to run the bounded QA + Triad loop directly:
+```text
+Run dev-triad on docs/backlog.md item #4
+```
+* **Lean Single-Session Mode (Default)**: Runs all stages in one session to minimize token usage while preserving all deterministic gates and SHA-256 locks.
+* **Isolated Subagent Mode**: If you prefer dedicated context windows per role (`QA-spec-agent`, `triad-enricher-agent`, `triad-fixer-agent`, `triad-evaluator-agent`, `sec-sast-sca-agent`), explicitly ask:
+  ```text
+  Run dev-triad using isolated subagents on MyFeature.md
+  ```
+
+### 6.3 Teach Permanent Rules via Living Memory (`#ai-pin` & `#ai-ignore`)
+During **Human Gate 2** or any code review in Antigravity chat, include inline memory tags:
+```text
+#ai-pin: Always use decimal (never double) for invoice totals and tax rates
+#ai-ignore: Ignore transient startup connection retries during local Docker Compose boot
+```
+Antigravity immediately persists these via `codebase-rag` (`record_living_memory_decision`), so future `QA-spec-agent` and `triad-enricher-agent` runs retrieve and enforce them automatically.
+
+### 6.4 Run Security & Live API DAST (`devsecops-gate` & `sec-dast-agent`)
+* **Static + Supply Chain + Coverage Sweep**:
+  ```text
+  Run devsecops-gate on my current branch
+  ```
+* **Live API DAST (OWASP ZAP + optional Nuclei)** while your `.NET` API is running locally or in staging:
+  ```text
+  Run Stage 4 DAST using sec-dast-agent against my running API
+  ```
+
+### 6.5 Run Autonomous SRE Triage (`sre-healer`)
+* **On-Demand Sweep** across Prometheus Golden Signals, Grafana Alerts, Grafana Loki error streams, and PostgreSQL `pg_stat_statements`:
+  ```text
+  Run sre-healer to audit Grafana, Loki, Prometheus, and slow SQL queries
+  ```
+* **Scheduled Background Automations**: Running `install.py --install-sre-automation` registers 3 isolated Antigravity automations (`sre-anomaly-detector`, `sre-error-log`, `sre-slow-query`) in `~/.gemini/config/automations/`. Any proposed fixes are staged on dedicated `sre/<slug>` branches for your review — never auto-merged to `main`.
+
+### 6.6 Configure a New Project or Deploy via CI Gate
+* **First-time project configuration** (`setup-deployment-env`): paste [`docs/prompts/SETUP_DEPLOYMENT_PROMPT.md`](docs/prompts/SETUP_DEPLOYMENT_PROMPT.md) into Antigravity, or prompt:
+  ```text
+  Use setup-deployment-env to inspect this repo and configure my deployment target, OpenAPI DAST, DB observability, and Stage-0 runner
+  ```
+* **Deploy through the Master CI Gate** (`deploy-via-ci-gate`):
+  ```text
+  Deploy using deploy-via-ci-gate to local
+  ```
+  *(or `to remote` once your SSH host is configured in `deployments/deploy/deploy.config.json`).*
+
+---
+
+## 7. Running Kit Verification Tests
 
 ```bash
 /opt/homebrew/bin/python3 -W error::DeprecationWarning -m unittest discover -s ai-automations/tests -v

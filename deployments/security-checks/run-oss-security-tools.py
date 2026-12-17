@@ -282,7 +282,7 @@ def run_osv_scanner(repo_root: Path, use_docker: bool = False, strict_ci: bool =
     bin_path = shutil.which("osv-scanner")
     docker_bin = shutil.which("docker")
     if bin_path:
-        res = subprocess.run([bin_path, "scan", "-r", str(repo_root), "--format", "json"], cwd=repo_root, capture_output=True, text=True)
+        res = subprocess.run([bin_path, "scan", "--format=json", "-r", str(repo_root)], cwd=repo_root, capture_output=True, text=True)
         rep = parse_osv_json(res.stdout)
         rep["engine"] = "native"
         # OSV-Scanner exit codes: 0=clean, 1=vulns found, 128=no packages found
@@ -291,7 +291,7 @@ def run_osv_scanner(repo_root: Path, use_docker: bool = False, strict_ci: bool =
         return rep
     if use_docker and docker_bin:
         res = subprocess.run(
-            [docker_bin, "run", "--rm", "-v", f"{repo_root.resolve()}:/src:ro", PINNED_IMAGES["osv_scanner"], "scan", "-r", "/src", "--format", "json"],
+            [docker_bin, "run", "--rm", "-v", f"{repo_root.resolve()}:/src:ro", PINNED_IMAGES["osv_scanner"], "scan", "--format=json", "-r", "/src"],
             capture_output=True,
             text=True,
         )

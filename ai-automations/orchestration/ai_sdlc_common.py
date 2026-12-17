@@ -34,10 +34,10 @@ PINNED_IMAGES: Dict[str, str] = {
     "semgrep": "semgrep/semgrep:1.189.0",
     "trivy": "aquasec/trivy:0.60.0",
     "zap": "ghcr.io/zaproxy/zaproxy:2.16.1",
-    "gitleaks": "ghcr.io/gitleaks/gitleaks:v8.24.2",
-    "osv_scanner": "ghcr.io/google/osv-scanner:v2.0.1",
-    "syft": "anchore/syft:v1.21.0",
-    "grype": "anchore/grype:v0.90.0",
+    "gitleaks": "ghcr.io/gitleaks/gitleaks:v8.30.1",
+    "osv_scanner": "ghcr.io/google/osv-scanner:v2.7.1",
+    "syft": "anchore/syft:v1.58.0",
+    "grype": "anchore/grype:v0.122.1",
     "nuclei": "projectdiscovery/nuclei:v3.11.1",
 }
 

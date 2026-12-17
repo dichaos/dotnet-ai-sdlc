@@ -11,13 +11,13 @@ Every security, quality, and compliance tool in `dotnet-ai-sdlc` is **free open-
 | **Pre-Write AST Guard** | Tree-Sitter (`pre_write_ast_gate.py`) | MIT | Blocks bad edits before disk write | Sub-12ms `SA1402`, layer boundaries, CQRS & DIP enforcement (Antigravity + Claude Code schemas) |
 | **SAST (OWASP + SOLID)** | **Semgrep** (`1.189.0`) / **Opengrep** | LGPL | `semgrep-report.json` | Full `p/owasp-top-ten` + `p/security-audit` + `csharp-solid-rules.yml` + `custom-architecture.yml` parity |
 | **SAST (C# Native)** | **Microsoft DevSkim** | MIT | `devskim-report.json` | C#-specific crypto/injection SARIF analysis |
-| **Secrets Scanning** | **Gitleaks** (`v8.24.2`) | MIT | `gitleaks-report.json` | Repo + Git history credential leak gate (fails on any finding) |
+| **Secrets Scanning** | **Gitleaks** (`v8.30.1`) | MIT | `gitleaks-report.json` | Repo + Git history credential leak gate (fails on any finding) |
 | **.NET Quality & Arch** | **Roslyn** + **NetArchTest.Rules** | MIT | `Directory.Build.props` + `.trx` | `TreatWarningsAsErrors=true`, active `CA1001`/`CA1501`/`CA1502`/`CA1506`, `RestorePackagesWithLockFile=true` |
 | **Coverage** | **Coverlet** + `check-coverage.py` + `diff-cover` | MIT | `coverage-summary.json` | Per-assembly line (`>=90%`) & branch coverage; blocks vacuous empty-assembly passes |
 | **Mutation Testing** | **Stryker.NET** (`--since` PR diff) | Apache-2.0 | `stryker-report.json` | Catches weak assertions by mutating logic and checking surviving mutants |
 | **Native SCA** | `dotnet list --vulnerable` + `npm audit` | MIT | `sca-report.json` | Transitive NuGet & npm `HIGH/CRITICAL` CVE gate (fails closed on network error) |
-| **Lockfile Advisory DB** | **Google OSV-Scanner** (`v2.0.1`) | Apache-2.0 | `osv-report.json` | Multi-ecosystem lockfile CVE matching against Google's OSV database |
-| **SBOM & Vuln Match** | **Anchore Syft** (`v1.21.0`) + **Grype** (`v0.90.0`) | Apache-2.0 | `sbom.cdx.json`, `grype-report.json` | Generates CycloneDX SBOM and scans all transitive artifacts |
+| **Lockfile Advisory DB** | **Google OSV-Scanner** (`v2.7.1`) | Apache-2.0 | `osv-report.json` | Multi-ecosystem lockfile CVE matching against Google's OSV database |
+| **SBOM & Vuln Match** | **Anchore Syft** (`v1.58.0`) + **Grype** (`v0.122.1`) | Apache-2.0 | `sbom.cdx.json`, `grype-report.json` | Generates CycloneDX SBOM and scans all transitive artifacts |
 | **License Compliance** | `run-license-check.py` | MIT | `license-report.json` | Audits **full transitive** CycloneDX SBOM + `packages.lock.json` + `project.assets.json` + `package-lock.json` (blocks GPL/AGPL) |
 | **Lifecycle & LTS** | `check_and_update_dependencies.py` | MIT | `dependency-report.json` | Checks `.NET` EOL dates, NuGet/npm outdated packages, and Dockerfile base images |
 | **DAST (Live API)** | **OWASP ZAP** (`2.16.1`) + **Nuclei** (`v3.11.1`) | Apache-2.0 / MIT | `zap-report.json`, `nuclei-report.json` | OpenAPI DAST with optional `ZAP_AUTH_HEADER_VALUE` authenticated scanning |

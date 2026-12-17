@@ -14,10 +14,10 @@ elif [ "$(uname -s)" = "Linux" ]; then
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     for img in \
       "semgrep/semgrep:1.189.0" \
-      "ghcr.io/gitleaks/gitleaks:v8.24.2" \
-      "ghcr.io/google/osv-scanner:v2.0.1" \
-      "anchore/syft:v1.21.0" \
-      "anchore/grype:v0.90.0" \
+      "ghcr.io/gitleaks/gitleaks:v8.30.1" \
+      "ghcr.io/google/osv-scanner:v2.7.1" \
+      "anchore/syft:v1.58.0" \
+      "anchore/grype:v0.122.1" \
       "ghcr.io/zaproxy/zaproxy:2.16.1"; do
       echo "  -> Pulling $img ..."
       docker pull "$img" || true

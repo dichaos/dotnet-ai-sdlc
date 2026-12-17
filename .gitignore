@@ -7,7 +7,7 @@ __pycache__/
 env/
 venv/
 node_modules/
-reports/
+/reports/
 deployments/reports/20*/
 deployments/reports/latest-release.html
 temp_*.html

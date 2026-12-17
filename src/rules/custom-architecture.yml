@@ -1,19 +1,62 @@
-# Generic Semgrep rules (customize `languages:` and route prefixes to match your project)
+# Generic .NET & TypeScript Semgrep / Opengrep Custom Architecture & Security Rules
+# Customize route prefixes or namespace constraints per project as needed.
 rules:
+  - id: dotnet-domain-efcore-leak
+    languages: [csharp]
+    severity: ERROR
+    paths:
+      include:
+        - "**/Domain/**"
+        - "*.Domain/**"
+    message: >-
+      Clean Architecture Violation: Domain layer files MUST remain persistence-agnostic and must not
+      import Microsoft.EntityFrameworkCore or Microsoft.AspNetCore.
+    pattern-either:
+      - pattern: using Microsoft.EntityFrameworkCore;
+      - pattern: using Microsoft.AspNetCore...;
+
+  - id: dotnet-banned-specflow
+    languages: [csharp]
+    severity: ERROR
+    message: >-
+      Living Memory (#ai-ignore SpecFlow): TechTalk.SpecFlow is end-of-life. Use Reqnroll
+      (using Reqnroll;) for all .NET BDD tests.
+    pattern: using TechTalk.SpecFlow;
+
+  - id: dotnet-no-sync-over-async
+    languages: [csharp]
+    severity: WARNING
+    message: >-
+      Reliability Violation: Avoid synchronous blocking (.Result / .Wait()) on Tasks in .NET services
+      and controllers; await asynchronously and propagate CancellationToken to prevent thread-pool starvation.
+    pattern-either:
+      - pattern: $TASK.Result
+      - pattern: $TASK.Wait()
+
+  - id: dotnet-raw-sql-command-string
+    languages: [csharp]
+    severity: ERROR
+    message: >-
+      SQL Injection Guardrail: Never construct SQL commands with string interpolation inside FromSqlRaw
+      or ExecuteSqlRaw. Use parameterized EF Core queries, ExecuteSqlInterpolatedAsync, or FromSql.
+    pattern-either:
+      - pattern: $CTX.Database.ExecuteSqlRaw($"...", ...)
+      - pattern: $SET.FromSqlRaw($"...", ...)
+
   - id: unauthenticated-state-mutation-route
     languages: [generic]
     severity: ERROR
     message: >-
-      Security Violation: State-mutating API routes (POST/PUT/DELETE under /api/) MUST enforce
-      explicit authentication and authorization scope checks before executing commands.
+      Security Violation: State-mutating HTTP routes (POST/PUT/DELETE under /api/) MUST enforce
+      explicit authorization attributes ([Authorize]) or RequireAuthorization() unless marked [AllowAnonymous].
     patterns:
-      - pattern-regex: "(?i)(POST|PUT|DELETE)[^\\n]*/api/(admin|control|billing)/"
-      - pattern-not-regex: "(?i)(Authorize|RequireScope|require_auth|require_scope)"
+      - pattern-regex: "(?i)(HttpPost|HttpPut|HttpDelete|MapPost|MapPut|MapDelete)[^\\n]*(admin|control|billing|users|tenants|orders)"
+      - pattern-not-regex: "(?i)(Authorize|RequireAuthorization|AllowAnonymous)"
 
   - id: no-float-precision-critical-values
-    languages: [generic]
+    languages: [csharp, typescript]
     severity: WARNING
     message: >-
-      Domain Rule (#ai-pin): Represent monetary, billing, or cumulative measurement quantities
-      using exact integer or decimal types, never floating-point types, to prevent rounding drift.
-    pattern-regex: "(?i)\\b(float|double|float32|float64)\\s+[a-z0-9_]*(amount|price|balance|billing|tariff|total_cents)[a-z0-9_]*"
+      Precision Guardrail: Represent financial, billing, pricing, or cumulative metric balances using
+      exact decimal (C#) or integer minor units, never binary float/double, to avoid IEEE-754 drift.
+    pattern-regex: "(?i)\\b(float|double|float32|float64)\\s+[a-z0-9_]*(amount|price|balance|billing|tariff|totalcents)[a-z0-9_]*"

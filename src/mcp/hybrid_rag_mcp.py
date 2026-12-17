@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Local Zero-Cloud Hybrid RAG & AST Guardrail stdio MCP Server.
+"""Local Zero-API-Key Hybrid RAG & .NET Architecture Guardrail stdio MCP Server (`codebase-rag`).
 
-Runs locally over stdio inside Antigravity (registered in ~/.gemini/config/mcp_config.json).
+Runs via stdio transport directly inside Antigravity (registered in ~/.gemini/config/mcp_config.json).
 Requires ZERO external API keys, vector databases, or cloud services:
-- SQLite FTS5 (:memory:) BM25 lexical search (exact class, method, error signatures)
-- scikit-learn TF-IDF (1-2 gram) cosine similarity (conceptual PRD/ADR search)
-- Reciprocal Rank Fusion (RRF) with priority boosting for #ai-pin / #ai-ignore decisions
-- Automatic mtime-based re-indexing when workspace files change
-- Tree-Sitter AST pre-write guardrail validation
+- SQLite FTS5 (:memory:) BM25 lexical search (exact class, method, error, and test signatures)
+- scikit-learn TF-IDF (1-2 gram) cosine similarity (conceptual PRD/ADR/codebase search)
+- Reciprocal Rank Fusion (RRF) with priority boosting for `#ai-pin` / `#ai-ignore` Living Memory
+  (both `docs/decisions/` and `ai-automations/rag/index.json`) and automatic `Status: Superseded` filtering
+- Automatic `mtime`-based re-indexing whenever workspace files change
+- Tree-Sitter AST indexing for C#, TypeScript/TSX, `.feature` BDD specs, and test suites
+- Shared Tree-Sitter AST guardrail validator (`ast_parser.audit_source_guardrails`)
 """
 
 from __future__ import annotations
@@ -23,9 +25,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer as FastMCP
 except ImportError:
-    from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore
+    from mcp.server.fastmcp import FastMCP  # type: ignore
 
 try:
     from sklearn.feature_extraction.text import TfidfVectorizer
@@ -64,19 +66,23 @@ mcp = FastMCP("codebase-rag")
 
 @dataclass
 class KnowledgeChunk:
+    """Represents a single indexed document, PRD section, ADR, Living Memory decision, test spec, or code symbol."""
+
     chunk_id: str
     title: str
-    category: str  # "decision-memory", "prd-specification", "architecture-doc", "code-symbol"
+    category: str  # "prd-specification", "decision-memory", "rag-memory", "architecture-doc", "code-symbol", "test-spec", "test-suite"
     rel_path: str
     content: str
     metadata: Dict[str, Any]
 
 
 class HybridRagEngine:
-    """In-memory SQLite FTS5 (BM25) + scikit-learn TF-IDF Hybrid RRF Engine with auto-refresh."""
+    """In-memory SQLite FTS5 (BM25) + scikit-learn TF-IDF Hybrid RRF Engine with automatic mtime refresh."""
 
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root.resolve()
+        self.rag_dir = self.repo_root / "ai-automations" / "rag"
+        self.docs_dir = self.repo_root / "docs"
         self.chunks: List[KnowledgeChunk] = []
         self.conn = sqlite3.connect(":memory:", check_same_thread=False)
         self.vectorizer: Optional[Any] = None
@@ -85,46 +91,68 @@ class HybridRagEngine:
         self.rebuild_index()
 
     def _discover_indexable_files(self) -> List[Tuple[Path, str]]:
-        """Collects docs, decisions, root rules, and source files with their categories."""
+        """Collects root docs, PRD/ADRs, Living Memory decisions, RAG entries, source symbols, and test suites."""
         files: List[Tuple[Path, str]] = []
+        seen: set[Path] = set()
 
-        for root_doc in ("GEMINI.md", "AGENTS.md", "README.md"):
-            p = self.repo_root / root_doc
-            if p.is_file():
-                files.append((p, "architecture-doc"))
+        def add_file(path: Path, cat: str) -> None:
+            resolved = path.resolve()
+            if resolved not in seen and path.is_file():
+                seen.add(resolved)
+                files.append((path, cat))
 
-        docs_dir = self.repo_root / "docs"
-        if docs_dir.is_dir():
-            for md_file in sorted(docs_dir.rglob("*.md")):
+        # 1. Root workspace contracts & documentation
+        for root_doc in ("GEMINI.md", "AGENTS.md", "README.md", "ai-automations/README.md"):
+            add_file(self.repo_root / root_doc, "architecture-doc")
+
+        # 2. docs/**/*.md (PRD specifications, docs/decisions/ Living Memory, ADRs & architecture docs)
+        if self.docs_dir.is_dir():
+            for md_file in sorted(self.docs_dir.rglob("*.md")):
                 rel = md_file.relative_to(self.repo_root).as_posix()
                 if rel.startswith("docs/decisions/"):
-                    files.append((md_file, "decision-memory"))
-                elif md_file.name.lower() == "prd.md":
-                    files.append((md_file, "prd-specification"))
+                    add_file(md_file, "decision-memory")
+                elif "prd" in md_file.name.lower():
+                    add_file(md_file, "prd-specification")
                 else:
-                    files.append((md_file, "architecture-doc"))
+                    add_file(md_file, "architecture-doc")
 
-        src_dir = self.repo_root / "src"
-        if src_dir.is_dir():
-            for root, dirs, fnames in os.walk(src_dir):
-                dirs[:] = [d for d in dirs if d not in PRUNED_DIRS and not d.startswith(".")]
-                for fname in sorted(fnames):
-                    if fname.endswith((".cs", ".ts", ".tsx")) and not fname.endswith(
-                        (".g.cs", ".Designer.cs", ".d.ts")
-                    ):
-                        files.append((Path(root) / fname, "code-symbol"))
+        # 3. ai-automations/rag/index.json and its linked markdown files
+        index_json_path = self.rag_dir / "index.json"
+        if index_json_path.is_file():
+            add_file(index_json_path, "rag-index")
+            for rag_subdir in ("errors", "decisions"):
+                d = self.rag_dir / rag_subdir
+                if d.is_dir():
+                    for md_file in sorted(d.glob("*.md")):
+                        add_file(md_file, "rag-linked-md")
 
-        # Index repository tests & BDD .feature files so QA & Enricher agents can read all existing tests
-        tests_dir = self.repo_root / "tests"
-        if tests_dir.is_dir():
-            for root, dirs, fnames in os.walk(tests_dir):
+        # 4. Source code, BDD .feature specs, and test suites across src/, tests/, and top-level .sln folders
+        code_roots = [self.repo_root / "src", self.repo_root / "tests"]
+        # Also include any sibling folder containing *.csproj when projects aren't under src/
+        for child in sorted(self.repo_root.iterdir()):
+            if child.is_dir() and child.name not in PRUNED_DIRS and not child.name.startswith("."):
+                if child.name not in ("src", "tests", "docs", "ai-automations", "deployments", "infrastructure"):
+                    if any(child.glob("*.sln")) or any(child.rglob("*.csproj")):
+                        code_roots.append(child)
+
+        for root_dir in code_roots:
+            if not root_dir.is_dir():
+                continue
+            for root, dirs, fnames in os.walk(root_dir):
                 dirs[:] = [d for d in dirs if d not in PRUNED_DIRS and not d.startswith(".")]
+                norm_root = root.replace("\\", "/").lower()
+                in_test_dir = "/tests/" in f"{norm_root}/" or ".tests/" in f"{norm_root}/" or norm_root.endswith("/tests")
                 for fname in sorted(fnames):
                     fpath = Path(root) / fname
                     if fname.endswith(".feature"):
-                        files.append((fpath, "test-spec"))
-                    elif fname.endswith((".cs", ".ts", ".tsx", ".py")) and not fname.endswith((".feature.cs", ".g.cs")):
-                        files.append((fpath, "test-suite"))
+                        add_file(fpath, "test-spec")
+                    elif fname.endswith((".g.cs", ".Designer.cs", ".feature.cs", ".d.ts")):
+                        continue
+                    elif in_test_dir or ".test." in fname.lower() or ".spec." in fname.lower():
+                        if fname.endswith((".cs", ".ts", ".tsx", ".py")):
+                            add_file(fpath, "test-suite")
+                    elif fname.endswith((".cs", ".ts", ".tsx")):
+                        add_file(fpath, "code-symbol")
 
         return files
 
@@ -145,6 +173,10 @@ class HybridRagEngine:
             self.rebuild_index(files=files, fingerprint=current_fp)
             return True
         return False
+
+    def _build_index(self) -> None:
+        """Backwards-compatible alias for rebuild_index()."""
+        self.rebuild_index()
 
     def rebuild_index(
         self,
@@ -170,6 +202,14 @@ class HybridRagEngine:
         for path, category in files:
             if category == "code-symbol":
                 self._index_code_symbol(path)
+            elif category == "rag-index":
+                self._index_rag_json(path)
+            elif category == "rag-linked-md":
+                continue
+            elif category == "test-spec":
+                self._index_plain_file(path, category="test-spec", max_len=4000)
+            elif category == "test-suite":
+                self._index_test_suite_file(path)
             else:
                 self._index_markdown_file(path, category=category)
 
@@ -193,25 +233,59 @@ class HybridRagEngine:
             self.vectorizer = None
             self.tfidf_matrix = None
 
+    def _index_rag_json(self, index_json_path: Path) -> None:
+        try:
+            rag_idx = json.loads(index_json_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        for doc in rag_idx.get("documents", []):
+            doc_id = doc.get("id", "RAG-UNKNOWN")
+            rel_f = doc.get("filePath", "")
+            md_path = self.rag_dir / rel_f
+            body = md_path.read_text(encoding="utf-8", errors="replace") if md_path.is_file() else ""
+            meta = dict(doc)
+            if "status: superseded" in body.lower() or str(doc.get("status", "")).lower() == "superseded":
+                meta["superseded"] = True
+            combined = (
+                f"ID: {doc_id}\nTitle: {doc.get('title')}\n"
+                f"Type: {doc.get('type')} | Action: {doc.get('action')}\n"
+                f"Patterns: {', '.join(doc.get('patterns', []))}\n"
+                f"Keywords: {', '.join(doc.get('keywords', []))}\n"
+                f"AppliesTo: {', '.join(doc.get('appliesTo', []))}\n\n{body}"
+            )
+            self.chunks.append(
+                KnowledgeChunk(
+                    chunk_id=doc_id,
+                    title=doc.get("title", doc_id),
+                    category="rag-memory",
+                    rel_path=f"ai-automations/rag/{rel_f}",
+                    content=combined[:4500],
+                    metadata=meta,
+                )
+            )
+
     def _index_markdown_file(self, path: Path, category: str) -> None:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return
         rel_path = path.relative_to(self.repo_root).as_posix()
-        split_pattern = r"(?m)^(?=#{2,3}\s+)" if category == "prd-specification" else r"(?m)^(?=##\s+)"
+        split_pattern = r"(?m)^(?=#{2,4}\s+)" if category == "prd-specification" else r"(?m)^(?=##\s+)"
+        max_len = 4500 if category == "prd-specification" else 3800
         sections = re.split(split_pattern, text)
+        text_lower = text.lower()
+        is_superseded = bool(re.search(r"status\*{0,2}\s*:\s*superseded", text_lower))
         for idx, sec in enumerate(sections):
             sec = sec.strip()
             if not sec:
                 continue
             first_line = sec.splitlines()[0].lstrip("# ").strip()
             meta: Dict[str, Any] = {"file": rel_path}
-            if "#ai-pin" in text.lower():
+            if "#ai-pin" in text_lower:
                 meta["tag"] = "ai-pin"
-            elif "#ai-ignore" in text.lower():
+            elif "#ai-ignore" in text_lower:
                 meta["tag"] = "ai-ignore"
-            if "status: superseded" in text.lower():
+            if is_superseded:
                 meta["superseded"] = True
             self.chunks.append(
                 KnowledgeChunk(
@@ -219,12 +293,64 @@ class HybridRagEngine:
                     title=f"{path.name}: {first_line[:90]}",
                     category=category,
                     rel_path=rel_path,
-                    content=sec[:4000],
+                    content=sec[:max_len],
                     metadata=meta,
                 )
             )
 
+    def _index_plain_file(self, path: Path, category: str, max_len: int = 4000) -> None:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        rel_path = path.relative_to(self.repo_root).as_posix()
+        first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), path.stem)
+        self.chunks.append(
+            KnowledgeChunk(
+                chunk_id=rel_path,
+                title=f"{path.name}: {first_line[:80]}",
+                category=category,
+                rel_path=rel_path,
+                content=text[:max_len],
+                metadata={"file": rel_path},
+            )
+        )
+
+    def _index_test_suite_file(self, path: Path) -> None:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        rel_path = path.relative_to(self.repo_root).as_posix()
+        if HAS_TREE_SITTER and path.suffix in (".cs", ".ts", ".tsx"):
+            analysis = (
+                AST_ENGINE.parse_csharp(text)
+                if path.suffix == ".cs"
+                else AST_ENGINE.parse_typescript(text, is_tsx=path.suffix == ".tsx")
+            )
+            type_names = [t.name for t in analysis.types]
+            methods = [m for t in analysis.types for m in t.methods]
+            header = (
+                f"Test Suite: {rel_path}\n"
+                f"Types: {', '.join(type_names) or path.stem}\n"
+                f"Methods: {', '.join(methods[:25])}\n\n"
+            )
+            snippet = text[:2500]
+            self.chunks.append(
+                KnowledgeChunk(
+                    chunk_id=rel_path,
+                    title=f"Test: {path.stem}",
+                    category="test-suite",
+                    rel_path=rel_path,
+                    content=(header + snippet)[:4000],
+                    metadata={"file": rel_path, "types": type_names},
+                )
+            )
+        else:
+            self._index_plain_file(path, category="test-suite", max_len=3500)
+
     def _index_code_symbol(self, path: Path) -> None:
+        """Extracts namespace, imports, type declarations, attributes, and method signatures via Tree-Sitter AST."""
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -236,16 +362,20 @@ class HybridRagEngine:
                 analysis = AST_ENGINE.parse_csharp(text)
             else:
                 analysis = AST_ENGINE.parse_typescript(text, is_tsx=path.suffix == ".tsx")
+
+            type_names = [t.name for t in analysis.types]
             type_summaries = [
                 f"{t.kind} {t.name}" + (f" : {', '.join(t.base_types)}" if t.base_types else "")
                 for t in analysis.types
             ]
+            all_attrs = [a for t in analysis.types for a in t.attributes]
             all_methods = [m for t in analysis.types for m in t.methods]
             summary = (
                 f"File: {rel_path} (Tree-Sitter AST: {analysis.language})\n"
                 f"Namespace: {analysis.namespace}\n"
                 f"Imports: {', '.join(analysis.imports[:15])}\n"
                 f"Declared Types: {', '.join(type_summaries) or path.stem}\n"
+                f"Attributes: {', '.join(all_attrs[:12])}\n"
                 f"Methods: {', '.join(all_methods[:15])}\n"
             )
             self.chunks.append(
@@ -255,12 +385,20 @@ class HybridRagEngine:
                     category="code-symbol",
                     rel_path=rel_path,
                     content=summary,
-                    metadata={"language": analysis.language, "types": [t.name for t in analysis.types]},
+                    metadata={
+                        "language": analysis.language,
+                        "namespace": analysis.namespace,
+                        "types": type_names,
+                        "imports": analysis.imports,
+                    },
                 )
             )
+            return
+
+        self._index_plain_file(path, category="code-symbol", max_len=2500)
 
     def search_hybrid(self, query: str, category: str = "all", top_k: int = 5) -> List[Dict[str, Any]]:
-        """Executes Reciprocal Rank Fusion (RRF) over SQLite FTS5 BM25 + TF-IDF Cosine Similarity."""
+        """Executes Reciprocal Rank Fusion (RRF) over SQLite FTS5 BM25 + TF-IDF Cosine Similarity + Living Memory boosts."""
         self.refresh_if_changed()
         if not self.chunks:
             return []
@@ -268,7 +406,7 @@ class HybridRagEngine:
         rrf_scores: Dict[int, float] = {}
         chunk_idx_by_id = {c.chunk_id: i for i, c in enumerate(self.chunks)}
 
-        # 1. Lexical BM25 via SQLite FTS5 (explicit OR across tokens so multi-word queries work)
+        # 1. Lexical BM25 via SQLite FTS5 (explicit OR across tokens so multi-word queries match cleanly)
         tokens = [re.sub(r"[^\w]", "", tok) for tok in query.split()]
         tokens = [t for t in tokens if len(t) >= 2]
         if tokens:
@@ -295,17 +433,32 @@ class HybridRagEngine:
                 if sims[idx] > 0.01:
                     rrf_scores[int(idx)] = rrf_scores.get(int(idx), 0.0) + 1.0 / (60 + rank)
 
-        # 3. Priority boost for active #ai-pin / #ai-ignore Living Memory decisions
+        # 3. Priority boosts & Superseded exclusion
+        q_lower = query.lower()
         q_tokens = {t.lower() for t in tokens if len(t) >= 3}
         for idx, chunk in enumerate(self.chunks):
             if chunk.metadata.get("superseded"):
                 rrf_scores.pop(idx, None)
                 continue
-            if chunk.category == "decision-memory" and idx in rrf_scores:
+            if chunk.category == "rag-memory":
+                for pat in chunk.metadata.get("patterns", []):
+                    try:
+                        if re.search(pat, query, re.IGNORECASE):
+                            rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 0.5
+                    except re.error:
+                        pass
+                for kw in chunk.metadata.get("keywords", []):
+                    if kw.lower() in q_lower:
+                        rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 0.15
+            elif chunk.category == "decision-memory" and idx in rrf_scores:
                 content_lower = chunk.content.lower()
                 overlap = sum(1 for t in q_tokens if t in content_lower)
                 if overlap > 0:
                     rrf_scores[idx] += 0.05 * min(overlap, 4)
+            elif chunk.category == "prd-specification":
+                title_lower = chunk.title.lower()
+                if any(tok in title_lower for tok in q_tokens):
+                    rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 0.08
 
         results: List[Dict[str, Any]] = []
         for idx in sorted(rrf_scores.keys(), key=lambda i: rrf_scores[i], reverse=True):
@@ -327,19 +480,23 @@ class HybridRagEngine:
 
         return results
 
-    def record_decision(
+    def search(self, query: str, category: str = "all", top_k: int = 5) -> List[Dict[str, Any]]:
+        """Backwards-compatible alias for search_hybrid()."""
+        return self.search_hybrid(query=query, category=category, top_k=top_k)
+
+    def record_living_memory(
         self,
         tag_type: str,
         target: str,
         rule_summary: str,
         rationale: str,
     ) -> Dict[str, Any]:
-        """Persists a human #ai-pin or #ai-ignore decision into docs/decisions/ and re-indexes RAM."""
+        """Persists an #ai-pin or #ai-ignore engineering lesson to docs/decisions/ and rebuilds RAM index."""
         clean_tag = tag_type.strip().lstrip("#").lower()
         if clean_tag not in ("ai-pin", "ai-ignore"):
             raise ValueError("tag_type must be 'ai-pin' or 'ai-ignore'.")
 
-        decisions_dir = self.repo_root / "docs" / "decisions"
+        decisions_dir = self.docs_dir / "decisions"
         decisions_dir.mkdir(parents=True, exist_ok=True)
 
         slug = re.sub(r"[^a-z0-9]+", "-", target.lower()).strip("-") or "decision"
@@ -364,13 +521,22 @@ class HybridRagEngine:
             "total_chunks": len(self.chunks),
         }
 
+    # Backwards-compatible alias matching starter kit tests
+    record_decision = record_living_memory
+
 
 ENGINE = HybridRagEngine(REPO_ROOT)
 
 
 @mcp.tool()
 def search_hybrid_rag(query: str, category: str = "all", top_k: int = 5) -> str:
-    """Searches project PRD, ADRs, Living Memory decisions (#ai-pin/#ai-ignore), and AST code symbols."""
+    """Searches PRD specifications, Living Memory (#ai-pin/#ai-ignore), RAG memory, architecture docs, BDD .feature specs, test suites, and C#/TypeScript AST symbols.
+
+    Args:
+        query: Search query, PRD requirement, error log line, test scenario, or code symbol.
+        category: Filter by 'all', 'prd-specification', 'decision-memory', 'rag-memory', 'architecture-doc', 'code-symbol', 'test-spec', or 'test-suite'.
+        top_k: Maximum number of results to return (1 to 15).
+    """
     hits = ENGINE.search_hybrid(query=query, category=category, top_k=top_k)
     return json.dumps(
         {
@@ -383,64 +549,125 @@ def search_hybrid_rag(query: str, category: str = "all", top_k: int = 5) -> str:
     )
 
 
+def _find_first_matching_file(repo_root: Path, patterns: Tuple[str, ...]) -> Optional[Path]:
+    for pat in patterns:
+        matches = sorted(repo_root.glob(pat))
+        for m in matches:
+            if m.is_file() and "/bin/" not in m.as_posix() and "/obj/" not in m.as_posix():
+                return m
+    return None
+
+
 @mcp.tool()
 def get_canonical_exemplar(pattern_type: str) -> str:
-    """Returns canonical file paths, mandatory rules, and live code previews for project patterns."""
-    exemplars = {
-        "domain-model": {
-            "path": "src/Domain/Models/SampleEntity.cs",
+    """Returns canonical file paths, mandatory .NET architectural rules, and live source previews for this repository.
+
+    Args:
+        pattern_type: One of 'controller' ('api-controller'), 'query-handler' ('repository'), 'command-handler', 'ef-entity' ('domain-model'), 'logging-loki', 'bdd-step', 'architecture-test', or 'ui-widget'.
+    """
+    catalog = {
+        "controller": {
+            "globs": ("src/**/Controllers/*Controller.cs", "**/Controllers/*Controller.cs"),
             "rules": [
-                "Strictly 1 top-level type per domain file.",
-                "Zero references to persistence/ORM or HTTP framework layers.",
-                "Use exact integer or decimal types for financial/measurement values (avoid float drift).",
+                "Inherit ControllerBase, decorate with [ApiController] and [Route(\"api/[controller]\")].",
+                "Inject ONLY interfaces (segregated I*Queries / command handlers); NEVER inject concrete DbContext.",
+                "Place request/response DTOs in dedicated files under Models/ or Contracts/ (SA1402: 1 type per file).",
             ],
+            "fallback": "using Microsoft.AspNetCore.Mvc;\n\nnamespace App.Api.Controllers;\n\n[ApiController]\n[Route(\"api/[controller]\")]\npublic sealed class SampleController : ControllerBase\n{\n    private readonly ISampleQueries _queries;\n    public SampleController(ISampleQueries queries) => _queries = queries;\n}",
         },
-        "repository": {
-            "path": "src/Infrastructure/Repositories/SampleRepository.cs",
+        "query-handler": {
+            "globs": ("src/**/*QueryHandler.cs", "src/**/*Queries.cs", "**/*QueryHandler.cs"),
             "rules": [
-                "Inject IDbConnectionFactory; never instantiate raw DB connections directly.",
-                "Parameterize all SQL queries and enforce tenant/owner scoping.",
+                "Read-only CQRS queries must inject read-only IReadDbContext and use .AsNoTracking().",
+                "NEVER inject write contexts or call SaveChanges/SaveChangesAsync inside a query handler.",
+                "Keep 1 top-level C# type per file matching the filename (SA1402).",
             ],
+            "fallback": "using System.Threading.Tasks;\n\nnamespace App.Application.Queries;\n\npublic sealed class GetSampleQueryHandler\n{\n    private readonly IAppReadDbContext _readDb;\n    public GetSampleQueryHandler(IAppReadDbContext readDb) => _readDb = readDb;\n}",
         },
-        "api-controller": {
-            "path": "src/Api/Controllers/SampleController.cs",
+        "command-handler": {
+            "globs": ("src/**/*CommandHandler.cs", "**/*CommandHandler.cs"),
             "rules": [
-                "Every state-mutating POST/PUT/DELETE endpoint MUST enforce authentication and explicit scope checks.",
-                "Delegate business rules to domain services; never embed raw SQL in controllers.",
+                "Encapsulate domain state transitions inside aggregate methods rather than public property setters.",
+                "Use TimeProvider for deterministic time-window logic in unit tests.",
             ],
+            "fallback": "using System;\n\nnamespace App.Application.Commands;\n\npublic sealed class CreateSampleCommandHandler\n{\n    private readonly IAppWriteDbContext _writeDb;\n    private readonly TimeProvider _clock;\n    public CreateSampleCommandHandler(IAppWriteDbContext writeDb, TimeProvider clock)\n    {\n        _writeDb = writeDb;\n        _clock = clock;\n    }\n}",
+        },
+        "ef-entity": {
+            "globs": ("src/**/*.Domain/**/*.cs", "src/**/Entities/*.cs"),
+            "rules": [
+                "Domain entities must have ZERO references to Microsoft.AspNetCore.Mvc.",
+                "Protect invariants with private setters and explicit domain methods.",
+            ],
+            "fallback": "namespace App.Domain.Entities;\n\npublic sealed class Order\n{\n    public Guid Id { get; private set; }\n    public string Status { get; private set; } = \"Draft\";\n    public void Submit() => Status = \"Submitted\";\n}",
+        },
+        "logging-loki": {
+            "globs": ("src/**/LokiLoggerConfigurationExtensions.cs", "**/LokiLoggerConfigurationExtensions.cs"),
+            "rules": [
+                "Keep Loki stream labels low-cardinality (app, service_name, environment, level).",
+                "Attach TraceId, RequestPath, StatusCode, and ErrorCategory as structured metadata.",
+            ],
+            "fallback": "// Wire Serilog + Grafana Loki using LokiLoggerConfigurationExtensions.AddPlatformLokiLogging(builder.Configuration, \"my-api\");",
         },
         "bdd-step": {
-            "path": "tests/BDD/Steps/SampleFeatureSteps.cs",
+            "globs": ("tests/**/*BDD.Tests/**/*Steps*.cs", "tests/**/Steps/*.cs"),
             "rules": [
-                "Always scope step classes strictly to their feature to prevent global step collisions.",
-                "Inject a deterministic virtual clock / time provider so time-window tests run in milliseconds.",
+                "Use Reqnroll (using Reqnroll;) and xUnit; NEVER import deprecated TechTalk.SpecFlow.",
+                "Scope bindings cleanly ([Binding], [Scope(Feature = \"...\")]), anchor regexes (^...$), and use ([^\"]*) captures.",
+                "Inject TimeProvider for deterministic time-window tests.",
             ],
+            "fallback": "using Reqnroll;\nusing Xunit;\n\nnamespace App.BDD.Tests.Steps;\n\n[Binding]\npublic sealed class SampleSteps\n{\n    [Given(@\"^the service is ready$\")]\n    public void GivenReady() => Assert.True(true);\n}",
+        },
+        "architecture-test": {
+            "globs": ("tests/**/*Architecture.Tests/ArchitectureTests.cs", "**/ArchitectureTests.cs"),
+            "rules": [
+                "Enforce controller conventions, interface-only controller DI, Domain purity, and CQRS read/write segregation.",
+            ],
+            "fallback": "// See docs/CODE_STRUCTURE.md and ArchitectureTests.cs.template for Roslyn/reflection checks.",
         },
         "ui-widget": {
-            "path": "src/Web/src/components/SampleWidget.tsx",
+            "globs": ("src/**/*.Web/src/hooks/*.ts", "src/**/*.Web/src/components/*.tsx"),
             "rules": [
-                "Keep UI modules focused (<= 2 top-level type declarations per file).",
-                "Prefer native platform fetch/EventSource over heavy deprecated HTTP clients.",
+                "Hydrate data dynamically from API endpoints; zero hardcoded business/tenant arrays.",
+                "Prefer SSE/WebSockets/SignalR over polling loops.",
             ],
+            "fallback": "// Dynamic React/TypeScript hook fetching API state without hardcoded entity lists.",
         },
     }
 
-    key = pattern_type.strip().lower()
-    if key not in exemplars:
-        return json.dumps({"error": f"Unknown pattern_type '{pattern_type}'", "valid_types": list(exemplars)}, indent=2)
+    aliases = {
+        "api-controller": "controller",
+        "repository": "query-handler",
+        "domain-model": "ef-entity",
+        "dapper-query": "query-handler",
+        "mediator": "command-handler",
+        "sse-realtime": "ui-widget",
+    }
 
-    info = exemplars[key]
-    file_path = REPO_ROOT / info["path"]
-    preview = ""
-    if file_path.is_file():
-        preview = "\n".join(file_path.read_text(encoding="utf-8", errors="replace").splitlines()[:60])
+    key = aliases.get(pattern_type.strip().lower(), pattern_type.strip().lower())
+    if key not in catalog:
+        return json.dumps(
+            {
+                "error": f"Unknown pattern_type '{pattern_type}'.",
+                "valid_types": list(catalog.keys()) + list(aliases.keys()),
+            },
+            indent=2,
+        )
+
+    info = catalog[key]
+    found = _find_first_matching_file(REPO_ROOT, info["globs"])
+    if found is not None:
+        canon_path = found.relative_to(REPO_ROOT).as_posix()
+        snippet = "\n".join(found.read_text(encoding="utf-8", errors="replace").splitlines()[:70])
+    else:
+        canon_path = info["globs"][0]
+        snippet = info["fallback"]
 
     return json.dumps(
         {
             "pattern_type": key,
-            "canonical_path": info["path"],
+            "canonical_path": canon_path,
             "mandatory_rules": info["rules"],
-            "source_preview": preview,
+            "source_preview": snippet,
         },
         indent=2,
     )
@@ -448,20 +675,32 @@ def get_canonical_exemplar(pattern_type: str) -> str:
 
 @mcp.tool()
 def validate_code_against_guardrails(target_rel_path: str, code_content: str) -> str:
-    """Validates candidate C# or TypeScript/TSX code via Tree-Sitter AST before writing to disk."""
-    report = audit_source_guardrails(target_rel_path, code_content)
+    """Validates proposed C# or TypeScript/TSX code against Tree-Sitter AST guardrails.
+
+    Args:
+        target_rel_path: Repository-relative path where the file will be saved.
+        code_content: Full source code of the proposed file.
+    """
+    report = audit_source_guardrails(target_rel_path, code_content, repo_root=REPO_ROOT)
     return json.dumps(report, indent=2)
 
 
 @mcp.tool()
-def record_rag_decision(
+def record_living_memory_decision(
     tag_type: str,
     target: str,
     rule_summary: str,
     rationale: str,
 ) -> str:
-    """Persists a permanent #ai-pin or #ai-ignore engineering lesson to docs/decisions/ and re-indexes RAM."""
-    result = ENGINE.record_decision(
+    """Persists a permanent #ai-pin or #ai-ignore engineering lesson to docs/decisions/ and immediately re-indexes RAM.
+
+    Args:
+        tag_type: Either 'ai-pin' or 'ai-ignore'.
+        target: Concise topic or symbol name.
+        rule_summary: Single-sentence rule future agents must obey.
+        rationale: Detailed engineering explanation for why this rule exists.
+    """
+    result = ENGINE.record_living_memory(
         tag_type=tag_type,
         target=target,
         rule_summary=rule_summary,
@@ -470,10 +709,69 @@ def record_rag_decision(
     return json.dumps(result, indent=2)
 
 
+@mcp.tool()
+def record_rag_decision(
+    doc_id: str,
+    title: str,
+    doc_type: str,
+    action: str,
+    patterns: List[str],
+    keywords: List[str],
+    applies_to: List[str],
+    rationale_markdown: str,
+    source_pr: str = "Local Agent Learning",
+) -> str:
+    """Saves a structured error rule or architectural decision into ai-automations/rag/ and rebuilds the live Hybrid RAG index."""
+    rag_dir = ENGINE.rag_dir
+    subdir = "errors" if doc_type == "error-ignore" else "decisions"
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    rel_file = f"{subdir}/{slug}.md"
+    full_md_path = rag_dir / rel_file
+    full_md_path.parent.mkdir(parents=True, exist_ok=True)
+    full_md_path.write_text(rationale_markdown, encoding="utf-8")
+
+    index_json_path = rag_dir / "index.json"
+    if index_json_path.is_file():
+        data = json.loads(index_json_path.read_text(encoding="utf-8"))
+    else:
+        data = {"version": "1.0.0", "description": "Local AI-SDLC RAG Index", "documents": []}
+
+    docs = [d for d in data.get("documents", []) if d.get("id") != doc_id]
+    entry = {
+        "id": doc_id,
+        "title": title,
+        "filePath": rel_file,
+        "type": doc_type,
+        "action": action,
+        "patterns": patterns,
+        "keywords": keywords,
+        "appliesTo": applies_to,
+        "sourcePr": source_pr,
+        "lastUpdated": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+    }
+    docs.append(entry)
+    data["documents"] = docs
+    index_json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    ENGINE.rebuild_index()
+    return json.dumps(
+        {"status": "recorded_and_reindexed", "entry": entry, "total_chunks": len(ENGINE.chunks)},
+        indent=2,
+    )
+
+
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
         print(f"Indexed {len(ENGINE.chunks)} chunks from {REPO_ROOT}")
-        sample_bad = "public record OrderItem(string Id);\npublic enum OrderStatus { Pending, Paid }"
-        print(validate_code_against_guardrails("src/Domain/Models/OrderItem.cs", sample_bad))
+        cats: Dict[str, int] = {}
+        for c in ENGINE.chunks:
+            cats[c.category] = cats.get(c.category, 0) + 1
+        print("Category breakdown:", json.dumps(cats, indent=2))
+        print(
+            validate_code_against_guardrails(
+                "src/Api/Controllers/TestController.cs",
+                "using TechTalk.SpecFlow;\npublic class A {}\npublic class B {}",
+            )
+        )
         sys.exit(0)
     mcp.run()

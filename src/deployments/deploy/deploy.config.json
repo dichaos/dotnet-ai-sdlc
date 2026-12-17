@@ -1,0 +1,22 @@
+{
+  "project_name": "DotNetApp",
+  "deploy_target": "local",
+  "target_host": "localhost",
+  "ssh_port": 22,
+  "ssh_user": "",
+  "remote_path": "/opt/dotnetapp",
+  "compose_file": "docker-compose.yml",
+  "observability_compose_file": "ai-automations/observability/docker-compose.observability.yml",
+  "api_service": "api",
+  "api_port": 5000,
+  "web_port": 8080,
+  "health_path": "/health",
+  "health_url": "http://localhost:5000/health",
+  "db_engine": "postgres",
+  "pg_container": "postgres",
+  "pg_user": "postgres",
+  "pg_db": "appdb",
+  "prometheus_url": "http://localhost:9090",
+  "loki_url": "http://localhost:3100",
+  "grafana_url": "http://localhost:3000"
+}

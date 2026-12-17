@@ -1,0 +1,40 @@
+name: .NET AI-SDLC CI Gate (Local Act & GitHub Actions)
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+jobs:
+  quality-and-security-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python QA & Coverage Dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Run Master CI Quality & Security Gate (--skip-deploy)
+        run: |
+          bash deployments/ci-gate.sh --skip-deploy
+
+      - name: Upload HTML Release Quality Gate Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-sdlc-release-report
+          path: deployments/reports/

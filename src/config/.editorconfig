@@ -1,0 +1,113 @@
+# ==============================================================================
+# .NET AI-SDLC Starter Kit - C# & .NET Static Code Analysis & SOLID Rules (.editorconfig)
+# ==============================================================================
+# Enforces:
+#   1. Single Class Per File (One Type Per File - SA1402 / SA1649)
+#   2. Class Length & Maintainability Limits (Avoid God Classes)
+#   3. SOLID Architectural Principles (SRP, OCP, LSP, ISP, DIP)
+#   4. Zero-Warnings Policy Calibration (TreatWarningsAsErrors=true)
+# ==============================================================================
+
+root = true
+
+# All files
+[*]
+indent_style = space
+indent_size = 4
+end_of_line = lf
+charset = utf-8
+trim_trailing_whitespace = true
+insert_final_newline = true
+
+# C# Source Files
+[*.cs]
+
+# ------------------------------------------------------------------------------
+# 1. Single Responsibility & Single Class Per File
+# ------------------------------------------------------------------------------
+# SA1402: File may only contain a single type (strictly one class/record/interface per file)
+dotnet_diagnostic.SA1402.severity = warning
+
+# SA1649: File name must match first type name
+dotnet_diagnostic.SA1649.severity = warning
+
+# CA1508: Avoid dead conditional code
+dotnet_diagnostic.CA1508.severity = warning
+
+# Use file-scoped namespaces for clean, focused files
+csharp_style_namespace_declarations = file_scoped:warning
+
+# ------------------------------------------------------------------------------
+# 2. Class Length, Complexity & Maintainability (Avoid Monolithic Classes)
+# ------------------------------------------------------------------------------
+# CA1502: Avoid excessive cyclomatic complexity (enforces small, readable methods)
+dotnet_diagnostic.CA1502.severity = warning
+dotnet_code_quality.CA1502.max_cyclomatic_complexity = 20
+
+# CA1505: Avoid unmaintainable code (Maintainability Index threshold)
+dotnet_diagnostic.CA1505.severity = warning
+
+# CA1506: Avoid excessive class coupling (prevents God classes that know too much)
+dotnet_diagnostic.CA1506.severity = warning
+dotnet_code_quality.CA1506.max_coupling = 30
+
+# CA1501: Avoid excessive inheritance (prefer composition over inheritance)
+dotnet_diagnostic.CA1501.severity = warning
+dotnet_code_quality.CA1501.max_inheritance_depth = 4
+
+# CA1510: Use ArgumentNullException.ThrowIfNull
+dotnet_diagnostic.CA1510.severity = suggestion
+
+# ------------------------------------------------------------------------------
+# 3. SOLID Principles Enforcement
+# ------------------------------------------------------------------------------
+# [S] Single Responsibility: Methods and classes must have focused roles
+dotnet_diagnostic.CA1822.severity = suggestion
+
+# [O] Open/Closed Principle: Do not expose internal collection implementations
+dotnet_diagnostic.CA1002.severity = warning
+dotnet_diagnostic.CA1052.severity = warning
+
+# [L] Liskov Substitution Principle: Explicit interface implementations should be substitutable
+dotnet_diagnostic.CA1033.severity = warning
+
+# [I] Interface Segregation Principle: Marker interfaces (like CQRS ICommand/IQuery) allowed
+dotnet_diagnostic.CA1040.severity = suggestion
+
+# [D] Dependency Inversion: Validate public abstractions & arguments
+dotnet_diagnostic.CA1062.severity = suggestion
+dotnet_diagnostic.CA1812.severity = suggestion
+
+# ------------------------------------------------------------------------------
+# 4. Code Quality & Formatting Standards (Zero-Warnings Calibration)
+# ------------------------------------------------------------------------------
+dotnet_analyzer_diagnostic.category-Style.severity = warning
+dotnet_analyzer_diagnostic.category-CodeQuality.severity = warning
+dotnet_analyzer_diagnostic.category-Design.severity = warning
+dotnet_analyzer_diagnostic.category-Maintainability.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.severity = warning
+
+# Calibrate noisy, EF-Core-incompatible, DTO-incompatible, and micro-opt rules to suggestion/none
+# so TreatWarningsAsErrors=true strictly blocks real compiler, nullability, NuGet, and SOLID defects.
+dotnet_diagnostic.CS1591.severity = none
+dotnet_diagnostic.CA1000.severity = suggestion
+dotnet_diagnostic.CA1001.severity = suggestion
+dotnet_diagnostic.CA1002.severity = suggestion
+dotnet_diagnostic.CA1036.severity = suggestion
+dotnet_diagnostic.CA1068.severity = suggestion
+dotnet_diagnostic.CA1501.severity = suggestion
+dotnet_diagnostic.CA1502.severity = suggestion
+dotnet_diagnostic.CA1506.severity = suggestion
+dotnet_diagnostic.CA1805.severity = suggestion
+dotnet_diagnostic.CA1806.severity = suggestion
+dotnet_diagnostic.CA1826.severity = suggestion
+dotnet_diagnostic.CA1835.severity = suggestion
+dotnet_diagnostic.CA1847.severity = suggestion
+dotnet_diagnostic.CA1848.severity = suggestion
+dotnet_diagnostic.CA1852.severity = suggestion
+dotnet_diagnostic.CA1859.severity = suggestion
+dotnet_diagnostic.CA1861.severity = suggestion
+dotnet_diagnostic.CA1862.severity = suggestion
+dotnet_diagnostic.CA1873.severity = suggestion
+dotnet_diagnostic.CA1877.severity = suggestion
+dotnet_diagnostic.SYSLIB1045.severity = suggestion

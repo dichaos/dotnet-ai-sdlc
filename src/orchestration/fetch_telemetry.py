@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Cross-Platform Gapless SRE Telemetry Collector.
+"""Cross-Platform Gapless SRE Telemetry Collector for .NET + Grafana + Loki + Prometheus.
 
-Queries local Prometheus, Loki, and PostgreSQL (`pg_stat_statements`) strictly for the
-window `[lastExecutionTimeUtc -> NOW]` tracked in `sre-agent-state.json`.
+Queries Prometheus, Grafana Loki, Grafana Alerts, and PostgreSQL (`pg_stat_statements`)
+strictly for the window `[lastExecutionTimeUtc -> NOW]` tracked in `sre-agent-state.json`.
 
 Design Guarantees:
-1. Cross-platform (macOS, Linux, Windows) using Python stdlib only (no external HTTP deps).
-2. Crash-safe checkpointing: fetching telemetry does NOT advance the checkpoint.
-   Call `--advance-checkpoint` ONLY after the SRE agent finishes triage/remediation.
-3. Circuit-breaker cooldowns: tracks recently-ticketed anomaly signatures to prevent
-   infinite remediation loops.
+1. Cross-platform (macOS, Linux, Windows) using Python stdlib only.
+2. Config-driven via `ai-automations/rules/devsecops.config.json` and `deployments/deploy/deploy.config.json`.
+3. Crash-safe checkpointing: fetching telemetry NEVER advances the checkpoint.
+   Call `--advance-checkpoint` ONLY after SRE remediation completes cleanly.
+4. Circuit-breaker cooldowns: suppresses re-ticketing of already-investigated anomaly signatures for 6 hours.
 """
 
 from __future__ import annotations
@@ -26,8 +26,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
-DEFAULT_STATE_PATH = Path("ai-automations/sre-agent-state.json")
-DEFAULT_SNAPSHOT_PATH = Path("ai-automations/sre-telemetry-snapshot.json")
+DEFAULT_STATE_PATH = Path("ai-automations/state/sre-agent-state.json")
+DEFAULT_SNAPSHOT_PATH = Path("ai-automations/state/sre-telemetry-snapshot.json")
+DEFAULT_CONFIG_PATH = Path("ai-automations/rules/devsecops.config.json")
 
 
 def parse_iso_utc(raw: str) -> datetime:
@@ -36,17 +37,26 @@ def parse_iso_utc(raw: str) -> datetime:
     return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def load_state(state_path: Path) -> Dict[str, Any]:
-    if state_path.is_file():
+def load_json_dict(path: Path) -> Dict[str, Any]:
+    if path.is_file():
         try:
-            return json.loads(state_path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
         except json.JSONDecodeError:
             pass
+    return {}
+
+
+def load_state(state_path: Path) -> Dict[str, Any]:
+    data = load_json_dict(state_path)
+    if data:
+        return data
     return {
-        "version": "1.0.0",
+        "version": "2.0.0",
         "lastExecutionTimeUtc": None,
         "runsCount": 0,
-        "environment": "home-local",
+        "environment": "local",
         "cooldowns": {},
     }
 
@@ -64,7 +74,7 @@ def resolve_window(state: Dict[str, Any], default_lookback_minutes: int = 30) ->
     return now - timedelta(minutes=default_lookback_minutes), now, False
 
 
-def http_get_json(url: str, timeout: int = 6) -> Dict[str, Any]:
+def http_get_json(url: str, timeout: int = 6) -> Any:
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -75,9 +85,17 @@ def query_prometheus(prometheus_url: str, lookback_seconds: int) -> tuple[Dict[s
     queries = {
         "targets_up": "up",
         "api_p95_latency_ms": (
+            f"histogram_quantile(0.95, sum(rate(http_server_request_duration_seconds_bucket[{window}])) by (le, http_route)) * 1000"
+        ),
+        "legacy_api_p95_latency_ms": (
             f"histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[{window}])) by (le, route)) * 1000"
         ),
-        "http_5xx_rate": f"sum(rate(http_requests_total{{status=~'5..'}}[{window}])) by (service, route)",
+        "http_5xx_rate": (
+            f"sum(rate(http_server_request_duration_seconds_count{{http_response_status_code=~'5..'}}[{window}])) by (service_name, http_route)"
+        ),
+        "container_restarts": (
+            f"increase(kube_pod_container_status_restarts_total[{window}])"
+        ),
         "active_db_connections": "pg_stat_activity_count",
     }
     metrics: Dict[str, Any] = {}
@@ -87,7 +105,7 @@ def query_prometheus(prometheus_url: str, lookback_seconds: int) -> tuple[Dict[s
         url = f"{prometheus_url.rstrip('/')}/api/v1/query?{encoded}"
         try:
             data = http_get_json(url)
-            if data.get("status") == "success":
+            if isinstance(data, dict) and data.get("status") == "success":
                 metrics[name] = data.get("data", {}).get("result", [])
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             errors.append(f"Prometheus query '{name}' failed: {exc}")
@@ -97,31 +115,60 @@ def query_prometheus(prometheus_url: str, lookback_seconds: int) -> tuple[Dict[s
 def query_loki(loki_url: str, start: datetime, end: datetime, limit: int = 200) -> tuple[List[Dict[str, Any]], List[str]]:
     start_ns = int(start.timestamp() * 1_000_000_000)
     end_ns = int(end.timestamp() * 1_000_000_000)
-    params = urllib.parse.urlencode(
-        {
-            "query": '{app=~".+", level=~"error|critical"}',
-            "start": str(start_ns),
-            "end": str(end_ns),
-            "limit": str(limit),
-        }
-    )
-    url = f"{loki_url.rstrip('/')}/loki/api/v1/query_range?{params}"
+    queries = [
+        '{app=~".+", level=~"error|critical|Error|Fatal"}',
+        '{service_name=~".+", severity_text=~"ERROR|FATAL|CRITICAL|Error|Critical"}',
+    ]
+    combined: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    seen_labels = set()
+
+    for logql in queries:
+        params = urllib.parse.urlencode(
+            {
+                "query": logql,
+                "start": str(start_ns),
+                "end": str(end_ns),
+                "limit": str(limit),
+            }
+        )
+        url = f"{loki_url.rstrip('/')}/loki/api/v1/query_range?{params}"
+        try:
+            data = http_get_json(url)
+            if isinstance(data, dict) and data.get("status") == "success":
+                for stream in data.get("data", {}).get("result", []):
+                    key = json.dumps(stream.get("stream", {}), sort_keys=True)
+                    if key not in seen_labels:
+                        seen_labels.add(key)
+                        combined.append(stream)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            errors.append(f"Loki query ({logql}) failed: {exc}")
+
+    # Only report errors if all LogQL queries failed and returned nothing
+    return combined, ([] if combined or not errors else errors[:1])
+
+
+def query_grafana_alerts(grafana_url: str) -> tuple[List[Dict[str, Any]], List[str]]:
+    """Checks Grafana firing/active alert instances without requiring external SDKs."""
+    if not grafana_url:
+        return [], []
+    url = f"{grafana_url.rstrip('/')}/api/alertmanager/grafana/api/v2/alerts?active=true"
     try:
-        data = http_get_json(url)
-        if data.get("status") == "success":
-            return data.get("data", {}).get("result", []), []
-        return [], [f"Loki non-success status: {data.get('status')}"]
+        data = http_get_json(url, timeout=5)
+        if isinstance(data, list):
+            return data, []
+        return [], []
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        return [], [f"Loki query failed: {exc}"]
+        return [], [f"Grafana alerts query failed: {exc}"]
 
 
 def query_pg_slow_statements(
     pg_container: str,
     pg_user: str,
     pg_db: str,
-    threshold_ms: float = 350.0,
+    threshold_ms: float = 250.0,
 ) -> tuple[List[Dict[str, Any]], List[str]]:
-    """Queries local Docker PostgreSQL pg_stat_statements for queries exceeding PRD latency budget."""
+    """Queries Docker PostgreSQL/TimescaleDB pg_stat_statements for slow SQL queries."""
     sql = (
         "SELECT json_agg(t) FROM ("
         "SELECT query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, rows "
@@ -171,7 +218,6 @@ def advance_checkpoint(
         "endUtc": window_end_utc,
     }
     cooldowns = state.setdefault("cooldowns", {})
-    # Prune expired cooldowns
     active_cooldowns = {
         sig: exp for sig, exp in cooldowns.items() if not exp or now < parse_iso_utc(exp)
     }
@@ -189,11 +235,14 @@ def fetch_snapshot(
     snapshot_path: Path,
     prometheus_url: str = "http://localhost:9090",
     loki_url: str = "http://localhost:3100",
-    pg_container: str = "app-postgres",
+    grafana_url: str = "http://localhost:3000",
+    pg_container: str = "postgres",
     pg_user: str = "postgres",
     pg_db: str = "appdb",
-    slow_query_ms: float = 350.0,
+    db_engine: str = "postgres",
+    slow_query_ms: float = 250.0,
     lookback_minutes: int = 30,
+    environment: str = "local",
 ) -> Dict[str, Any]:
     state = load_state(state_path)
     start, end, is_continuous = resolve_window(state, default_lookback_minutes=lookback_minutes)
@@ -201,9 +250,14 @@ def fetch_snapshot(
 
     metrics, prom_errors = query_prometheus(prometheus_url, duration_sec)
     loki_streams, loki_errors = query_loki(loki_url, start, end)
-    slow_queries, pg_errors = query_pg_slow_statements(pg_container, pg_user, pg_db, slow_query_ms)
+    grafana_alerts, grafana_errors = query_grafana_alerts(grafana_url)
+    if db_engine == "postgres" and pg_container:
+        slow_queries, pg_errors = query_pg_slow_statements(pg_container, pg_user, pg_db, slow_query_ms)
+    else:
+        slow_queries, pg_errors = [], []
 
     snapshot = {
+        "environment": environment,
         "windowStartUtc": start.isoformat().replace("+00:00", "Z"),
         "windowEndUtc": end.isoformat().replace("+00:00", "Z"),
         "windowDurationSeconds": duration_sec,
@@ -213,8 +267,9 @@ def fetch_snapshot(
         ],
         "metrics": metrics,
         "lokiErrorStreams": loki_streams,
+        "grafanaAlerts": grafana_alerts,
         "slowQueries": slow_queries,
-        "collectorErrors": prom_errors + loki_errors + pg_errors,
+        "collectorErrors": prom_errors + loki_errors + grafana_errors + pg_errors,
     }
 
     snapshot_path.parent.mkdir(parents=True, exist_ok=True)
@@ -223,26 +278,29 @@ def fetch_snapshot(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Gapless SRE Telemetry Collector")
+    parser = argparse.ArgumentParser(description="Gapless SRE Telemetry Collector (Prometheus + Grafana + Loki + PG)")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
     parser.add_argument("--state-file", type=Path, default=DEFAULT_STATE_PATH)
     parser.add_argument("--output", type=Path, default=DEFAULT_SNAPSHOT_PATH)
-    parser.add_argument("--prometheus-url", default="http://localhost:9090")
-    parser.add_argument("--loki-url", default="http://localhost:3100")
-    parser.add_argument("--pg-container", default="app-postgres")
-    parser.add_argument("--pg-user", default="postgres")
-    parser.add_argument("--pg-db", default="appdb")
-    parser.add_argument("--slow-query-ms", type=float, default=350.0)
+    parser.add_argument("--environment", default="local")
+    parser.add_argument("--prometheus-url", default=None)
+    parser.add_argument("--loki-url", default=None)
+    parser.add_argument("--grafana-url", default=None)
+    parser.add_argument("--pg-container", default=None)
+    parser.add_argument("--pg-user", default=None)
+    parser.add_argument("--pg-db", default=None)
+    parser.add_argument("--slow-query-ms", type=float, default=250.0)
     parser.add_argument("--lookback-minutes", type=int, default=30)
     parser.add_argument(
         "--advance-checkpoint",
         action="store_true",
-        help="Advance sre-agent-state.json using the window in --output snapshot (run AFTER remediation succeeds).",
+        help="Advance sre-agent-state.json using the window in --output snapshot (run AFTER triage succeeds).",
     )
     parser.add_argument(
         "--cooldown-signature",
         action="append",
         default=[],
-        help="Anomaly signature to place in cooldown so it is not re-ticketed immediately.",
+        help="Anomaly signature to place in 6-hour cooldown so it is not re-ticketed immediately.",
     )
     args = parser.parse_args()
 
@@ -260,16 +318,28 @@ def main() -> int:
         print(json.dumps({"status": "checkpoint_advanced", "state": updated}, indent=2))
         return 0
 
+    cfg = load_json_dict(args.config)
+    prom_url = args.prometheus_url or str(cfg.get("prometheus_url", "http://localhost:9090"))
+    loki_url = args.loki_url or str(cfg.get("loki_url", "http://localhost:3100"))
+    grafana_url = args.grafana_url or str(cfg.get("grafana_url", "http://localhost:3000"))
+    pg_container = args.pg_container if args.pg_container is not None else str(cfg.get("pg_container", "postgres"))
+    pg_user = args.pg_user or str(cfg.get("pg_user", "postgres"))
+    pg_db = args.pg_db or str(cfg.get("pg_db", "appdb"))
+    db_engine = str(cfg.get("db_engine", "postgres"))
+
     snapshot = fetch_snapshot(
         state_path=args.state_file,
         snapshot_path=args.output,
-        prometheus_url=args.prometheus_url,
-        loki_url=args.loki_url,
-        pg_container=args.pg_container,
-        pg_user=args.pg_user,
-        pg_db=args.pg_db,
+        prometheus_url=prom_url,
+        loki_url=loki_url,
+        grafana_url=grafana_url,
+        pg_container=pg_container,
+        pg_user=pg_user,
+        pg_db=pg_db,
+        db_engine=db_engine,
         slow_query_ms=args.slow_query_ms,
         lookback_minutes=args.lookback_minutes,
+        environment=args.environment,
     )
     print(json.dumps(snapshot, indent=2))
     return 0

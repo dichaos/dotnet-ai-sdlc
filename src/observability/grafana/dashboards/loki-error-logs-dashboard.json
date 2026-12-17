@@ -1,0 +1,240 @@
+{
+  "title": "Platform Error Logs (Grafana Loki)",
+  "uid": "platform-loki-error-logs",
+  "tags": ["loki", "logs", "errors", "dotnet", "sre"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "refresh": "5s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "app",
+        "label": "Service (app)",
+        "type": "query",
+        "datasource": { "type": "loki", "uid": "P8E80F9AEF21F6940" },
+        "query": "label_values(app)",
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".+",
+        "current": { "selected": true, "text": "All", "value": "$__all" },
+        "refresh": 2
+      },
+      {
+        "name": "level",
+        "label": "Log Level",
+        "type": "custom",
+        "query": "error,warning,info,critical",
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".+",
+        "current": { "selected": true, "text": "error + warning", "value": ["error", "warning"] }
+      },
+      {
+        "name": "search",
+        "label": "Search (TraceId / Path / Text)",
+        "type": "textbox",
+        "query": "",
+        "current": { "text": "", "value": "" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Total Errors & Criticals (Selected Window)",
+      "gridPos": { "h": 4, "w": 8, "x": 0, "y": 0 },
+      "datasource": { "type": "loki", "uid": "P8E80F9AEF21F6940" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(count_over_time({app=~\"$app\", level=~\"error|critical\"} [$__range])) or vector(0)",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "value": null, "color": "green" },
+              { "value": 1, "color": "red" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Total Warnings (Selected Window)",
+      "gridPos": { "h": 4, "w": 8, "x": 8, "y": 0 },
+      "datasource": { "type": "loki", "uid": "P8E80F9AEF21F6940" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(count_over_time({app=~\"$app\", level=\"warning\"} [$__range])) or vector(0)",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "value": null, "color": "green" },
+              { "value": 1, "color": "orange" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Distinct Failing Services",
+      "gridPos": { "h": 4, "w": 8, "x": 16, "y": 0 },
+      "datasource": { "type": "loki", "uid": "P8E80F9AEF21F6940" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count(sum by (app) (count_over_time({app=~\"$app\", level=~\"error|critical\"} [$__range]))) or vector(0)",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "value": null, "color": "green" },
+              { "value": 1, "color": "red" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Log Volume by Service & Level",
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 4 },
+      "datasource": { "type": "loki", "uid": "P8E80F9AEF21F6940" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (app, level) (count_over_time({app=~\"$app\", level=~\"$level\"} |~ \"(?i)$search\" [$__interval]))",
+          "legendFormat": "{{app}} ({{level}})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "stacking": { "mode": "normal" }
+          }
+        }
+      }
+    },
+    {
+      "id": 8,
+      "type": "table",
+      "title": "Errors & Warnings Grouped by Signature (Selected Window)",
+      "description": "Counts distinct error/warning occurrences grouped by service, level, ErrorCategory, exception type, source context, and log message template.",
+      "gridPos": { "h": 9, "w": 16, "x": 0, "y": 10 },
+      "datasource": { "type": "loki", "uid": "P8E80F9AEF21F6940" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sort_desc(topk(50, sum by (app, level, ErrorCategory, ExceptionType, SourceContext, MessageTemplate) (count_over_time({app=~\"$app\", level=~\"$level\"} |~ \"(?i)$search\" | json ErrorCategory=\"ErrorCategory\", ExceptionType=\"Exception.Type\", SourceContext=\"SourceContext\", MessageTemplate=\"MessageTemplate\" [$__range]))))",
+          "queryType": "instant"
+        }
+      ],
+      "transformations": [
+        { "id": "labelsToFields", "options": { "mode": "columns" } },
+        { "id": "merge", "options": {} },
+        { "id": "sortBy", "options": { "fields": {}, "sort": [{ "field": "Value #A", "desc": true }] } },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true },
+            "indexByName": {
+              "Value #A": 0,
+              "app": 1,
+              "level": 2,
+              "ErrorCategory": 3,
+              "ExceptionType": 4,
+              "SourceContext": 5,
+              "MessageTemplate": 6
+            },
+            "renameByName": {
+              "Value #A": "Count",
+              "app": "Service",
+              "level": "Level",
+              "ErrorCategory": "Error Category",
+              "ExceptionType": "Exception",
+              "SourceContext": "Source",
+              "MessageTemplate": "Error Template"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "table",
+      "title": "Error Categories (Count)",
+      "description": "Occurrence count per ErrorCategory in the selected time range.",
+      "gridPos": { "h": 9, "w": 8, "x": 16, "y": 10 },
+      "datasource": { "type": "loki", "uid": "P8E80F9AEF21F6940" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sort_desc(sum by (ErrorCategory) (count_over_time({app=~\"$app\", level=~\"$level\"} |~ \"(?i)$search\" | json ErrorCategory=\"ErrorCategory\" | ErrorCategory!=\"\" [$__range])))",
+          "queryType": "instant"
+        }
+      ],
+      "transformations": [
+        { "id": "labelsToFields", "options": { "mode": "columns" } },
+        { "id": "merge", "options": {} },
+        { "id": "sortBy", "options": { "fields": {}, "sort": [{ "field": "Value #A", "desc": true }] } },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true },
+            "indexByName": { "ErrorCategory": 0, "Value #A": 1 },
+            "renameByName": { "ErrorCategory": "Error Category", "Value #A": "Count" }
+          }
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "logs",
+      "title": "Error & Warning Log Stream (All Services)",
+      "gridPos": { "h": 11, "w": 24, "x": 0, "y": 19 },
+      "datasource": { "type": "loki", "uid": "P8E80F9AEF21F6940" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{app=~\"$app\", level=~\"$level\"} |~ \"(?i)$search\"",
+          "queryType": "range"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": true,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    }
+  ]
+}

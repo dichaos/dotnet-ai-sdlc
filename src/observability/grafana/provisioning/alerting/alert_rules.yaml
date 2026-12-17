@@ -1,0 +1,130 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: "Infrastructure Storage & Resource Alerts"
+    folder: "Infrastructure Alerts"
+    interval: "30s"
+    rules:
+      - uid: "disk-space-dangerously-low"
+        title: "Host Disk Space Dangerously Low (<10%)"
+        condition: "B"
+        data:
+          - refId: "A"
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "Prometheus"
+            model:
+              editorMode: "code"
+              expr: '(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|fuse.*",mountpoint!~"/boot.*"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|fuse.*",mountpoint!~"/boot.*"} * 100) < 10'
+              instant: true
+              range: false
+              refId: "A"
+          - refId: "B"
+            datasourceUid: "__expr__"
+            model:
+              conditions:
+                - evaluator:
+                    params: [0]
+                    type: "gt"
+                  operator:
+                    type: "and"
+                  query:
+                    params: ["A"]
+                  reducer:
+                    params: []
+                    type: "last"
+                  type: "query"
+              expression: "A"
+              type: "threshold"
+              refId: "B"
+        for: "2m"
+        annotations:
+          summary: "Host disk space dangerously low (< 10% free)"
+          description: "Storage space on mountpoint is critically low with less than 10% remaining."
+        labels:
+          severity: "critical"
+          category: "storage"
+
+      - uid: "host-cpu-usage-high"
+        title: "Host CPU Usage Over Limit (>85%)"
+        condition: "B"
+        data:
+          - refId: "A"
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "Prometheus"
+            model:
+              editorMode: "code"
+              expr: '(100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100)) > 85'
+              instant: true
+              range: false
+              refId: "A"
+          - refId: "B"
+            datasourceUid: "__expr__"
+            model:
+              conditions:
+                - evaluator:
+                    params: [0]
+                    type: "gt"
+                  operator:
+                    type: "and"
+                  query:
+                    params: ["A"]
+                  reducer:
+                    params: []
+                    type: "last"
+                  type: "query"
+              expression: "A"
+              type: "threshold"
+              refId: "B"
+        for: "5m"
+        annotations:
+          summary: "Host CPU usage exceeded 85%"
+          description: "Host system CPU utilization sustained above 85% for more than 5 minutes."
+        labels:
+          severity: "warning"
+          category: "cpu"
+
+      - uid: "host-memory-usage-high"
+        title: "Host Memory Usage Over Limit (>85%)"
+        condition: "B"
+        data:
+          - refId: "A"
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "Prometheus"
+            model:
+              editorMode: "code"
+              expr: '((1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100) > 85'
+              instant: true
+              range: false
+              refId: "A"
+          - refId: "B"
+            datasourceUid: "__expr__"
+            model:
+              conditions:
+                - evaluator:
+                    params: [0]
+                    type: "gt"
+                  operator:
+                    type: "and"
+                  query:
+                    params: ["A"]
+                  reducer:
+                    params: []
+                    type: "last"
+                  type: "query"
+              expression: "A"
+              type: "threshold"
+              refId: "B"
+        for: "5m"
+        annotations:
+          summary: "Host memory consumption is over limit (> 85%)"
+          description: "Host available memory has dropped below safe limits."
+        labels:
+          severity: "warning"
+          category: "memory"

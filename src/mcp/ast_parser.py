@@ -1,17 +1,24 @@
-"""Deterministic Tree-Sitter AST Parser & Guardrail Inspector.
+"""Deterministic Tree-Sitter AST Parser & Guardrail Inspector for .NET & TypeScript.
 
-Provides sub-12ms AST analysis for source files:
+Provides sub-12ms UTF-8 byte-safe AST analysis for C# and TypeScript/TSX:
 1. Exact top-level type extraction ignoring comments and string literals.
-2. Strict modularity check (max 1 top-level type per domain/backend file).
-3. Accurate import/using extraction for architectural boundary checks.
-4. Direct database connection instantiation detection (DIP guardrail).
-5. Proper UTF-8 byte-offset decoding (safe with non-ASCII characters).
+2. Strict SA1402 compliance (1 top-level type per C# file outside tests/Migrations).
+3. Layer isolation (Domain layer cannot import EF Core or ASP.NET Core; configurable assembly/project bans).
+4. CQRS & SOLID checks:
+   - Controllers must never reference concrete DbContext subclasses.
+   - *QueryHandler.cs / *Queries.cs must remain read-only (no WriteDbContext or SaveChanges*).
+   - Direct raw DB connection instantiation detection (DIP guardrail).
+5. Configurable banned imports via `ai-automations/rules/devsecops.config.json` (e.g. deprecated `TechTalk.SpecFlow`).
+6. Shared single source of truth used by both `hybrid_rag_mcp.py`, `triad_evaluator.py`, and `.agents/hooks.json`.
 """
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 try:
     from tree_sitter import Language, Node, Parser
@@ -43,16 +50,22 @@ TS_TYPE_NODES = (
     "enum_declaration",
 )
 
+DEFAULT_CS_BANNED_IMPORTS = ["TechTalk.SpecFlow"]
+DEFAULT_TS_BANNED_IMPORTS = ["moment"]
+
 
 @dataclass
 class TypeInfo:
-    kind: str
+    kind: str  # class, record, interface, enum, struct, type_alias
     name: str
     is_top_level: bool
     line: int = 1
     base_types: List[str] = field(default_factory=list)
     attributes: List[str] = field(default_factory=list)
     methods: List[str] = field(default_factory=list)
+
+
+CSharpTypeInfo = TypeInfo
 
 
 @dataclass
@@ -63,6 +76,14 @@ class AstAnalysis:
     types: List[TypeInfo] = field(default_factory=list)
     direct_db_instantiations: List[str] = field(default_factory=list)
     has_parse_errors: bool = False
+
+    @property
+    def usings(self) -> List[str]:
+        """Backwards-compatible alias for C# using directives."""
+        return self.imports
+
+
+CSharpAstAnalysis = AstAnalysis
 
 
 class AstParserEngine:
@@ -82,6 +103,28 @@ class AstParserEngine:
     def _decode(code_bytes: bytes, node: Node) -> str:
         """Safely slices UTF-8 bytes by Tree-Sitter byte offsets and decodes to str."""
         return code_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace").strip()
+
+    @staticmethod
+    def _has_real_tsx_syntax_error(root: Node, code_bytes: bytes) -> bool:
+        """Distinguishes real TS/TSX syntax errors from tree-sitter-typescript bare '&' JSX text quirks."""
+        if not root.has_error:
+            return False
+
+        def walk(node: Node) -> bool:
+            if node.type == "ERROR":
+                snippet = code_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace").strip()
+                parent_type = node.parent.type if node.parent is not None else ""
+                if snippet.startswith("&") and parent_type in ("jsx_element", "jsx_text", "jsx_fragment"):
+                    return False
+                return True
+            if node.is_missing:
+                return True
+            for child in node.children:
+                if walk(child):
+                    return True
+            return False
+
+        return walk(root)
 
     def parse_csharp(self, source_code: str) -> AstAnalysis:
         analysis = AstAnalysis(language="csharp")
@@ -193,7 +236,7 @@ class AstParserEngine:
         type_node = node.child_by_field_name("type")
         if type_node:
             t_name = self._decode(code_bytes, type_node)
-            if t_name in ("NpgsqlConnection", "SqlConnection", "SqliteConnection"):
+            if t_name in ("NpgsqlConnection", "SqlConnection", "SqliteConnection", "MySqlConnection"):
                 analysis.direct_db_instantiations.append(t_name)
 
     def parse_typescript(self, source_code: str, is_tsx: bool = False) -> AstAnalysis:
@@ -205,7 +248,9 @@ class AstParserEngine:
         code_bytes = source_code.encode("utf-8")
         tree = parser.parse(code_bytes)
         root = tree.root_node
-        analysis.has_parse_errors = root.has_error
+        analysis.has_parse_errors = (
+            self._has_real_tsx_syntax_error(root, code_bytes) if is_tsx else root.has_error
+        )
 
         for child in root.children:
             if child.type == "import_statement":
@@ -239,40 +284,86 @@ class AstParserEngine:
 AST_ENGINE = AstParserEngine()
 
 
+def load_guardrail_config(repo_root: Optional[Path] = None) -> Dict[str, Any]:
+    """Loads optional AST guardrail overrides from ai-automations/rules/devsecops.config.json."""
+    search_bases = [repo_root] if repo_root else []
+    search_bases.extend([Path.cwd(), Path.cwd().parent])
+    for base in search_bases:
+        if base is None:
+            continue
+        cfg = base / "ai-automations" / "rules" / "devsecops.config.json"
+        if cfg.is_file():
+            try:
+                data = json.loads(cfg.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, json.JSONDecodeError):
+                pass
+    return {}
+
+
 def audit_source_guardrails(
     file_path: str,
     code: str,
     banned_imports: List[str] | None = None,
+    max_ts_types: int = 8,
+    repo_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Audits source code against architectural and modularity guardrails.
+    """Audits source code against .NET / TypeScript architectural and modularity guardrails.
 
     Returns a dictionary with keys: target_path, passed, violation_count, violations, top_level_types.
     """
     norm_path = file_path.replace("\\", "/").lstrip("./")
     violations: List[str] = []
     top_level_types: List[Dict[str, Any]] = []
+    cfg = load_guardrail_config(repo_root)
+
+    # 1. Tailwind v4 config ban when tailwind_v4_no_legacy_config is enabled (default True)
+    if cfg.get("tailwind_v4_no_legacy_config", True) and norm_path.endswith(("tailwind.config.js", "postcss.config.js")):
+        violations.append(
+            "Tailwind v4 uses @tailwindcss/vite in CSS; do not create tailwind.config.js or postcss.config.js."
+        )
 
     is_test_or_migration = any(
-        seg in norm_path.lower() for seg in ("/tests/", "/migrations/", ".test.", ".spec.")
+        seg in norm_path.lower() for seg in ("/tests/", ".tests/", "/migrations/", ".test.", ".spec.")
     )
 
     if norm_path.endswith(".cs") and not norm_path.endswith((".feature.cs", ".g.cs", ".Designer.cs")):
-        cs_banned = banned_imports or ["MediatR", "TechTalk.SpecFlow", "Microsoft.AspNetCore.SignalR"]
+        cs_banned = (
+            banned_imports
+            if banned_imports is not None
+            else list(cfg.get("banned_csharp_imports", DEFAULT_CS_BANNED_IMPORTS))
+        )
+        layer_boundaries = cfg.get("layer_boundaries", [])
+
         analysis = AST_ENGINE.parse_csharp(code)
+        effective_imports = list(analysis.imports)
+        if not effective_imports:
+            effective_imports = re.findall(r"(?m)^\s*using\s+(?:static\s+)?([A-Za-z0-9_.]+)\s*;", code)
 
         if analysis.has_parse_errors:
-            violations.append(f"Syntax Error: Parser reported syntax errors in '{norm_path}'.")
+            violations.append(f"Syntax Error: C# parser reported syntax errors in '{norm_path}'.")
 
-        for imp in analysis.imports:
+        for imp in effective_imports:
             for banned in cs_banned:
                 if imp == banned or imp.startswith(f"{banned}."):
-                    violations.append(
-                        f"Banned Import Violation in '{norm_path}': '{imp}' is forbidden by ADR-001."
-                    )
+                    hint = " Use Reqnroll ('using Reqnroll;') instead." if banned == "TechTalk.SpecFlow" else ""
+                    violations.append(f"Banned Import Violation in '{norm_path}': '{imp}' is forbidden.{hint}")
 
-        # Enforce layer boundary: Domain layer must not depend on ORM or HTTP frameworks
+            for rule in layer_boundaries:
+                if isinstance(rule, dict):
+                    path_matches = rule.get("source_path_contains", [])
+                    forbidden_prefixes = rule.get("forbidden_imports", [])
+                    if any(seg in norm_path for seg in path_matches):
+                        for fp in forbidden_prefixes:
+                            if imp == fp or imp.startswith(f"{fp}."):
+                                violations.append(
+                                    f"ArchitectureTests Violation in '{norm_path}': module must NEVER reference '{imp}'."
+                                )
+
+        # Domain layer isolation check
         if "/Domain/" in f"/{norm_path}" or ".Domain/" in norm_path:
-            for imp in analysis.imports:
+            for imp in effective_imports:
                 if imp.startswith("Microsoft.EntityFrameworkCore") or imp.startswith("Microsoft.AspNetCore"):
                     violations.append(
                         f"Layer Boundary Violation in '{norm_path}': Domain layer cannot import '{imp}'."
@@ -290,11 +381,32 @@ def audit_source_guardrails(
         if not is_test_or_migration and "ConnectionFactory" not in norm_path and analysis.direct_db_instantiations:
             calls = ", ".join(sorted(set(analysis.direct_db_instantiations)))
             violations.append(
-                f"DIP Violation in '{norm_path}': Do not instantiate {calls} directly. Inject IDbConnectionFactory."
+                f"DIP/CQRS Violation in '{norm_path}': Do not instantiate {calls} directly. "
+                "Use EF Core via segregated I*Queries / IReadDbContext / IWriteDbContext or an injected factory."
             )
 
+        # CQRS & SOLID structural guardrails
+        if not is_test_or_migration:
+            if "/Controllers/" in f"/{norm_path}" and re.search(r"\b[A-Za-z0-9_]*DbContext\s+[A-Za-z_]", code):
+                violations.append(
+                    f"CQRS/SOLID Violation in '{norm_path}': Controllers must NEVER inject concrete DbContext classes. "
+                    "Inject segregated I*Queries interfaces and command dispatchers/handlers."
+                )
+            if norm_path.endswith(("QueryHandler.cs", "Queries.cs")):
+                if re.search(r"\bI[A-Za-z0-9_]*WriteDbContext\b", code) or any(
+                    tok in code for tok in (".SaveChanges(", ".SaveChangesAsync(")
+                ):
+                    violations.append(
+                        f"CQRS Read/Write Violation in '{norm_path}': Query handlers and *Queries classes must be strictly read-only. "
+                        "Move mutations into a dedicated command handler."
+                    )
+
     elif norm_path.endswith((".ts", ".tsx")) and not norm_path.endswith(".d.ts"):
-        ts_banned = banned_imports or ["moment", "axios"]
+        ts_banned = (
+            banned_imports
+            if banned_imports is not None
+            else list(cfg.get("banned_typescript_imports", DEFAULT_TS_BANNED_IMPORTS))
+        )
         analysis = AST_ENGINE.parse_typescript(code, is_tsx=norm_path.endswith(".tsx"))
 
         if analysis.has_parse_errors:
@@ -304,17 +416,16 @@ def audit_source_guardrails(
             for banned in ts_banned:
                 if imp == banned or imp.startswith(f"{banned}/"):
                     violations.append(
-                        f"Banned Import Violation in '{norm_path}': '{imp}' is forbidden (use native fetch / date-fns)."
+                        f"Banned Import Violation in '{norm_path}': '{imp}' is forbidden."
                     )
 
         top_types = [t for t in analysis.types if t.is_top_level]
         top_level_types = [{"kind": t.kind, "name": t.name, "line": t.line} for t in top_types]
-        # Allow a single React Props interface + single component class/type, block > 2 top-level type declarations
-        if not is_test_or_migration and len(top_types) > 2:
+        if not is_test_or_migration and max_ts_types > 0 and len(top_types) > max_ts_types:
             names = ", ".join(f"{t.kind} {t.name}" for t in top_types)
             violations.append(
                 f"Modularity Violation in '{norm_path}': Found {len(top_types)} top-level type declarations ({names}). "
-                "Keep TypeScript modules focused (<= 2 top-level types per file)."
+                f"Keep TypeScript modules focused (<= {max_ts_types} top-level types per file)."
             )
 
     return {

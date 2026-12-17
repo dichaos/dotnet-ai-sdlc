@@ -1,0 +1,44 @@
+groups:
+  - name: api_and_slo_alerts
+    rules:
+      - alert: ApiAvailabilityErrorBudgetBurn
+        expr: (sum(rate(http_requests_received_total{code=~"5.."}[5m])) / clamp_min(sum(rate(http_requests_received_total[5m])), 1)) > 0.002
+        for: 5m
+        labels:
+          severity: critical
+          category: availability
+        annotations:
+          summary: "API 5xx error rate breaching 99.8% availability budget"
+          description: "API 5xx ratio is {{ $value | printf \"%.4f\" }} (> 0.2% error budget)."
+
+      - alert: ApiHighP95Latency
+        expr: (histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le)) * 1000) > 250
+        for: 5m
+        labels:
+          severity: warning
+          category: latency
+        annotations:
+          summary: "API P95 latency exceeded 250ms budget"
+          description: "Measured P95 latency is {{ $value | printf \"%.1f\" }} ms."
+
+  - name: storage_and_resource_alerts
+    rules:
+      - alert: HostDiskSpaceDangerouslyLow
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|fuse.*",mountpoint!~"/boot.*"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|fuse.*",mountpoint!~"/boot.*"} * 100) < 10
+        for: 2m
+        labels:
+          severity: critical
+          category: storage
+        annotations:
+          summary: "Host disk space dangerously low on {{ $labels.mountpoint }}"
+          description: "Storage space on mountpoint '{{ $labels.mountpoint }}' is critically low: {{ $value | printf \"%.2f\" }}% free."
+
+      - alert: HostMemoryUsageCritical
+        expr: ((1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100) > 90
+        for: 3m
+        labels:
+          severity: critical
+          category: memory
+        annotations:
+          summary: "Host memory usage critically high (> 90%)"
+          description: "Host memory consumption is at {{ $value | printf \"%.2f\" }}%."

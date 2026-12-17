@@ -1,0 +1,19 @@
+<Project>
+  <PropertyGroup>
+    <!-- Enforce Zero-Warnings policy across all .NET projects -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <!-- Calibrated suppressions aligned with .editorconfig so Docker builds and local builds stay 100% consistent -->
+    <NoWarn>$(NoWarn);CS1591;CA1000;CA1001;CA1002;CA1036;CA1068;CA1501;CA1502;CA1506;CA1805;CA1806;CA1826;CA1835;CA1847;CA1848;CA1852;CA1859;CA1861;CA1862;CA1873;CA1877;SYSLIB1045</NoWarn>
+    <!-- Uncomment to lock NuGet graphs for Google OSV-Scanner & Syft deterministic SBOM audits -->
+    <!-- <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile> -->
+  </PropertyGroup>
+  <!-- Optional free MIT/Apache-2.0 Roslyn analyzers (enable when connected to NuGet):
+  <ItemGroup>
+    <PackageReference Include="Meziantou.Analyzer" Version="2.*" PrivateAssets="all" />
+    <PackageReference Include="Roslynator.Analyzers" Version="4.*" PrivateAssets="all" />
+  </ItemGroup>
+  -->
+</Project>

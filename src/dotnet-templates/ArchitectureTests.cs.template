@@ -1,0 +1,181 @@
+using System;
+using System.Linq;
+using System.Reflection;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Routing;
+using Microsoft.EntityFrameworkCore;
+using Xunit;
+
+namespace App.Architecture.Tests
+{
+    /// <summary>
+    /// Replace Assembly anchors below with your actual Api, Domain, Application, and Infrastructure types.
+    /// </summary>
+    public class ArchitectureTests
+    {
+        // TODO: Point these anchors to real types in your solution assemblies
+        private static readonly Assembly ApiAssembly = typeof(ArchitectureTests).Assembly;
+        private static readonly Assembly DomainAssembly = typeof(ArchitectureTests).Assembly;
+        private static readonly Assembly ApplicationAssembly = typeof(ArchitectureTests).Assembly;
+
+        [Fact]
+        public void AllControllers_MustInheritFromControllerBase()
+        {
+            var controllerTypes = ApiAssembly.GetTypes()
+                .Where(t => t.IsClass && !t.IsAbstract && t.Name.EndsWith("Controller", StringComparison.Ordinal))
+                .ToList();
+
+            foreach (var type in controllerTypes)
+            {
+                Assert.True(
+                    typeof(ControllerBase).IsAssignableFrom(type),
+                    $"Controller '{type.FullName}' must inherit from ControllerBase.");
+            }
+        }
+
+        [Fact]
+        public void AllControllers_MustHaveApiControllerAndRouteAttributes()
+        {
+            var controllerTypes = ApiAssembly.GetTypes()
+                .Where(t => t.IsClass && !t.IsAbstract && typeof(ControllerBase).IsAssignableFrom(t))
+                .ToList();
+
+            foreach (var type in controllerTypes)
+            {
+                Assert.True(
+                    type.GetCustomAttribute<ApiControllerAttribute>() != null,
+                    $"Controller '{type.FullName}' must be decorated with [ApiController].");
+                Assert.True(
+                    type.GetCustomAttribute<RouteAttribute>() != null,
+                    $"Controller '{type.FullName}' must declare a [Route] attribute.");
+            }
+        }
+
+        [Fact]
+        public void AllControllerPublicEndpoints_MustHaveHttpMethodAttributes()
+        {
+            var controllerTypes = ApiAssembly.GetTypes()
+                .Where(t => t.IsClass && !t.IsAbstract && typeof(ControllerBase).IsAssignableFrom(t))
+                .ToList();
+
+            foreach (var controller in controllerTypes)
+            {
+                var actions = controller.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly)
+                    .Where(m => !m.IsSpecialName && (typeof(IActionResult).IsAssignableFrom(m.ReturnType) || m.ReturnType.Name.Contains("ActionResult", StringComparison.Ordinal)))
+                    .ToList();
+
+                foreach (var action in actions)
+                {
+                    var hasHttpMethod = action.GetCustomAttributes().Any(attr => attr is HttpMethodAttribute);
+                    Assert.True(
+                        hasHttpMethod,
+                        $"Action '{controller.Name}.{action.Name}' must have an explicit HTTP method attribute ([HttpGet], [HttpPost], etc.).");
+                }
+            }
+        }
+
+        [Fact]
+        public void AllControllerConstructors_MustDependOnlyOnInterfaces()
+        {
+            var controllerTypes = ApiAssembly.GetTypes()
+                .Where(t => t.IsClass && !t.IsAbstract && typeof(ControllerBase).IsAssignableFrom(t))
+                .ToList();
+
+            foreach (var controller in controllerTypes)
+            {
+                var ctors = controller.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
+                Assert.NotEmpty(ctors);
+
+                foreach (var ctor in ctors)
+                {
+                    foreach (var param in ctor.GetParameters())
+                    {
+                        Assert.True(
+                            param.ParameterType.IsInterface,
+                            $"Controller '{controller.Name}' constructor parameter '{param.Name}' has concrete type '{param.ParameterType.FullName}'. Inject interfaces only (SOLID DIP).");
+                    }
+                }
+            }
+        }
+
+        [Fact]
+        public void ApiControllersAndServices_MustNotReferenceDbContextDirectly()
+        {
+            static bool IsDbContextType(Type? type)
+            {
+                if (type == null) return false;
+                if (type.IsByRef || type.IsPointer || type.IsArray)
+                    return IsDbContextType(type.GetElementType());
+                if (type.IsGenericType && type.GetGenericArguments().Any(IsDbContextType))
+                    return true;
+                return typeof(DbContext).IsAssignableFrom(type);
+            }
+
+            var targetTypes = ApiAssembly.GetTypes()
+                .Where(t => t.Namespace != null && (
+                    t.Namespace.Contains(".Controllers", StringComparison.Ordinal) ||
+                    t.Namespace.Contains(".Services", StringComparison.Ordinal)))
+                .ToList();
+
+            var flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            foreach (var type in targetTypes)
+            {
+                foreach (var field in type.GetFields(flags))
+                    Assert.False(IsDbContextType(field.FieldType), $"'{type.FullName}.{field.Name}' must not reference DbContext directly.");
+
+                foreach (var ctor in type.GetConstructors(flags))
+                    foreach (var p in ctor.GetParameters())
+                        Assert.False(IsDbContextType(p.ParameterType), $"'{type.FullName}' parameter '{p.Name}' must not reference DbContext directly.");
+            }
+        }
+
+        [Fact]
+        public void DomainAssembly_MustNotDependOnEfCoreOrAspNetCore()
+        {
+            var referenced = DomainAssembly.GetReferencedAssemblies();
+            var hasForbidden = referenced.Any(a =>
+                a.Name != null && (
+                    a.Name.Contains("EntityFramework", StringComparison.OrdinalIgnoreCase) ||
+                    a.Name.Contains("AspNetCore", StringComparison.OrdinalIgnoreCase)));
+
+            Assert.False(hasForbidden, "Domain layer must remain decoupled from EF Core and ASP.NET Core.");
+        }
+
+        [Fact]
+        public void QueryClasses_MustNotInjectWriteDbContext()
+        {
+            var queryTypes = ApplicationAssembly.GetTypes()
+                .Where(t => t.IsClass && !t.IsAbstract && (
+                    t.Name.EndsWith("QueryHandler", StringComparison.Ordinal) ||
+                    t.Name.EndsWith("Queries", StringComparison.Ordinal)))
+                .ToList();
+
+            foreach (var type in queryTypes)
+            {
+                foreach (var ctor in type.GetConstructors(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    foreach (var p in ctor.GetParameters())
+                    {
+                        var pname = p.ParameterType.Name;
+                        var isWriteOrConcrete = typeof(DbContext).IsAssignableFrom(p.ParameterType)
+                            || pname.Contains("WriteDbContext", StringComparison.OrdinalIgnoreCase);
+                        Assert.False(
+                            isWriteOrConcrete,
+                            $"Query class '{type.FullName}' injects mutable/concrete context '{p.ParameterType.FullName}'. Inject read-only IReadDbContext instead.");
+                    }
+                }
+            }
+        }
+
+        // Optional NetArchTest.Rules example (add PackageReference Include="NetArchTest.Rules"):
+        // [Fact]
+        // public void Domain_ShouldNotHaveDependencyOnInfrastructureOrApi()
+        // {
+        //     var result = NetArchTest.Rules.Types.InAssembly(DomainAssembly)
+        //         .ShouldNot()
+        //         .HaveDependencyOnAny("Microsoft.EntityFrameworkCore", "Microsoft.AspNetCore")
+        //         .GetResult();
+        //     Assert.True(result.IsSuccessful);
+        // }
+    }
+}

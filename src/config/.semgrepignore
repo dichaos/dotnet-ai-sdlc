@@ -1,0 +1,36 @@
+# Semgrep / Opengrep ignore file
+# Exclude build outputs, dependencies, generated artifacts, and test reports
+
+# .NET artifacts
+**/bin/
+**/obj/
+**/.vs/
+**/*.user
+**/*.suo
+**/*.g.cs
+**/*.Designer.cs
+**/*.feature.cs
+
+# Node / Frontend artifacts
+**/node_modules/
+**/dist/
+**/.vite/
+**/coverage/
+**/playwright-report/
+**/test-results/
+
+# Git & IDEs
+.git/
+.idea/
+.vscode/
+
+# Virtual Environments
+venv/
+.venv/
+env/
+
+# Generated security & CI reports
+deployments/reports/
+security-reports/
+zap-reports/
+reports/

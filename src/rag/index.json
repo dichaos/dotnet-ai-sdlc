@@ -1,0 +1,74 @@
+{
+  "version": "2.0.0",
+  "project": "DotNetApp",
+  "entries": [
+    {
+      "id": "RAG-DEC-001",
+      "category": "decision",
+      "title": "Pin critical database and LTS runtime major versions (#ai-pin)",
+      "path": "decisions/dependency-pinning-rules.md",
+      "keywords": ["ai-pin", "pin", "nuget", "upgrade", "efcore", "npgsql", "lts"]
+    },
+    {
+      "id": "RAG-DEC-002",
+      "category": "decision",
+      "title": "Reqnroll step regex anchoring & WebApplicationFactory auth conventions",
+      "path": "decisions/reqnroll-step-conventions.md",
+      "keywords": ["reqnroll", "bdd", "gherkin", "webapplicationfactory", "steps"]
+    },
+    {
+      "id": "RAG-DEC-003",
+      "category": "decision",
+      "title": "Pull Request review feedback (#ai-pin / #ai-ignore) ingestion guidelines",
+      "path": "decisions/review-feedback-guidelines.md",
+      "keywords": ["ai-pin", "ai-ignore", "review", "pr", "living-memory"]
+    },
+    {
+      "id": "RAG-DEC-004",
+      "category": "decision",
+      "title": "4-Tier Test Pyramid Lock & Zero Compiler Warnings Policy",
+      "path": "decisions/test-pyramid-and-zero-warnings.md",
+      "keywords": ["pyramid", "unit", "integration", "architecture", "warnings"]
+    },
+    {
+      "id": "RAG-ERR-001",
+      "category": "error-rule",
+      "action": "fix",
+      "title": "Ban optimistic fallback test assertions",
+      "path": "errors/optimistic-test-fallbacks.md",
+      "keywords": ["fallback", "assert", "test", "reqnroll", "mock"]
+    },
+    {
+      "id": "RAG-ERR-002",
+      "category": "error-rule",
+      "action": "ignore",
+      "title": "Transient startup container dependency retry window",
+      "path": "errors/transient-broker-connection.md",
+      "keywords": ["startup", "connection refused", "postgres", "broker", "retry"]
+    },
+    {
+      "id": "RAG-ERR-003",
+      "category": "error-rule",
+      "action": "ignore",
+      "title": "Development frontend Vite HMR WebSocket disconnects",
+      "path": "errors/vite-hmr-connection-loss.md",
+      "keywords": ["vite", "hmr", "websocket", "dev", "disconnect"]
+    },
+    {
+      "id": "RAG-SEC-001",
+      "category": "error-rule",
+      "action": "ignore",
+      "title": "OWASP ZAP timestamp & local CORS/cookie headers on dev OpenAPI",
+      "path": "errors/zap-healthcheck-reflection.md",
+      "keywords": ["zap", "dast", "10015", "10096", "openapi"]
+    },
+    {
+      "id": "RAG-SQL-001",
+      "category": "error-rule",
+      "action": "ignore",
+      "title": "Background telemetry rollup & maintenance vacuum pg_stat_statements entries",
+      "path": "errors/postgres-slow-query-index-rule.md",
+      "keywords": ["pg_stat_statements", "vacuum", "analyze", "slow-query", "concurrrently"]
+    }
+  ]
+}

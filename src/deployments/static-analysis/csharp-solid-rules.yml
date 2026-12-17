@@ -1,0 +1,48 @@
+rules:
+  - id: csharp-srp-god-controller
+    languages: [csharp]
+    severity: WARNING
+    paths:
+      include:
+        - "**/Controllers/**"
+    message: >-
+      SOLID (SRP/DIP): Controllers must delegate business and data access logic to CQRS dispatchers
+      or segregated query/command services rather than accessing DbContext directly.
+    pattern-regex: "private\\s+readonly\\s+[A-Za-z0-9_]*DbContext\\b"
+
+  - id: csharp-dip-raw-db-connection
+    languages: [csharp]
+    severity: ERROR
+    paths:
+      exclude:
+        - "**/tests/**"
+        - "**/Migrations/**"
+    message: >-
+      SOLID (DIP): Avoid instantiating raw SqlConnection/NpgsqlConnection inside application code;
+      inject EF Core DbContext interfaces or repository abstractions through DI.
+    pattern-regex: "new\\s+(NpgsqlConnection|SqlConnection|MySqlConnection|SqliteConnection)\\s*\\("
+
+  - id: csharp-async-void-forbidden
+    languages: [csharp]
+    severity: ERROR
+    message: >-
+      Reliability (LSP/Error Handling): Avoid `async void` methods outside UI event handlers because
+      unhandled exceptions crash the .NET process; return `Task` or `ValueTask`.
+    pattern-regex: "\\basync\\s+void\\s+[A-Za-z0-9_]+\\s*\\("
+
+  - id: csharp-empty-catch-block
+    languages: [csharp]
+    severity: WARNING
+    message: >-
+      Observability: Never swallow exceptions in empty catch blocks; log structured errors via
+      ILogger (exported to Grafana Loki) or rethrow.
+    pattern-regex: "catch\\s*(?:\\([^)]*\\))?\\s*\\{\\s*\\}"
+
+  - id: csharp-weak-crypto-hash
+    languages: [csharp]
+    severity: ERROR
+    message: >-
+      Security (OWASP A02): Do not use MD5 or SHA1 for security-sensitive hashing or tokens; use SHA256/SHA512.
+    pattern-either:
+      - pattern: MD5.Create()
+      - pattern: SHA1.Create()

@@ -1,7 +1,77 @@
 {
+  "project_name": "DotNetApp",
+  "solution_path": "",
+  "bdd_project_path": "",
+  "architecture_project_path": "",
+  "frontend_path": "",
+  "frontend_enabled": false,
   "build_command": "",
   "feature_test_command": "",
   "full_test_command": "",
+  "coverage_threshold": 90.0,
+  "coverage_threshold_min": 90.0,
+  "coverage_branch_min": 0.0,
+  "coverage_exclude": [
+    "*Tests*",
+    "*.Tests",
+    "*.BDD*",
+    "*.Architecture*"
+  ],
+  "banned_csharp_imports": [
+    "TechTalk.SpecFlow"
+  ],
+  "banned_typescript_imports": [
+    "moment"
+  ],
+  "layer_boundaries": {
+    "domain_markers": [
+      "/Domain/",
+      ".Domain/"
+    ],
+    "forbidden_domain_imports": [
+      "Microsoft.EntityFrameworkCore",
+      "Microsoft.AspNetCore",
+      "Npgsql",
+      "Dapper"
+    ]
+  },
+  "tailwind_v4_no_legacy_config": true,
+  "health_url": "http://localhost:5000/health",
+  "openapi_url": "http://host.docker.internal:5000/swagger/v1/swagger.json",
+  "dast_mode": "if-running",
+  "prometheus_url": "http://localhost:9090",
+  "loki_url": "http://localhost:3100",
+  "grafana_url": "http://localhost:3000",
+  "db_engine": "postgres",
+  "pg_container": "postgres",
+  "pg_user": "postgres",
+  "pg_db": "appdb",
+  "stage0_runner": {
+    "mode": "auto",
+    "command": "",
+    "require_external_cli": false
+  },
   "sca_severity": "HIGH,CRITICAL",
-  "sca_command": ""
+  "sca_command": "",
+  "sast_engine": "auto",
+  "oss_tools": {
+    "use_docker_fallbacks": false,
+    "enable_gitleaks": true,
+    "enable_devskim": true,
+    "enable_osv_scanner": true,
+    "enable_syft_sbom": true,
+    "enable_grype": true,
+    "enable_stryker_mutation": false,
+    "stryker_threshold_break": 80.0,
+    "enable_nuclei": false
+  },
+  "license_policy": {
+    "strict": false,
+    "allow_copyleft": false
+  },
+  "observability": {
+    "always_use_grafana": true,
+    "always_use_loki": true,
+    "always_use_prometheus": true
+  }
 }

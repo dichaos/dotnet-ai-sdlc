@@ -65,48 +65,9 @@ With the **Lights-On Coding Factory**, specialized agents automate planning, AST
 
 ## End-to-End Pipeline Flow
 
-```mermaid
-%%{init: {'theme': 'neutral', 'themeVariables': {'fontSize': '12px'}, 'flowchart': {'nodeSpacing': 24, 'rankSpacing': 28, 'padding': 8, 'curve': 'basis'}}}%%
-flowchart TD
-    Req["Feature, Bug, or SRE Ticket"] --> Stage0["Stage 0: Ground via codebase-rag\n& Draft ADR (Track L)"]
-    Stage0 --> Gate0{"HUMAN GATE 0\nApprove ADR?"}
-    Gate0 -->|Revise| Stage0
+[![End-to-End Pipeline Flow — Lights-On Coding Factory (.NET)](./docs/images/end-to-end-pipeline-flow.png)](./docs/images/end-to-end-pipeline-flow.png)
 
-    Gate0 -->|Approved| QAAgent["QA-spec-agent\n4-Tier Test Pyramid + Reqnroll .feature"]
-    QAAgent --> Gate1{"HUMAN GATE 1\nApprove Test Pyramid?"}
-    Gate1 -->|Refine| QAAgent
-    Gate1 -->|Approved| Lock["SHA-256 Lock .feature\n& Gate-1 Plan"]
-
-    subgraph DevTriad ["Bounded Dev Triad (Max 5 Cycles)"]
-        direction TB
-        Lock --> Enricher["Enricher (Read-Only)\n1-Call Context Bundle + Scope Plan"]
-        Enricher --> Fixer["Fixer (AST-Guarded)\nWrite .NET Code + All 4 Test Tiers"]
-        Fixer -.-> ASTHook["PreToolUse Hook\nTree-Sitter AST Guard"]
-        ASTHook -.->|Deny| Fixer
-        ASTHook -->|Allow| Eval["0-Token CLI Evaluator\n0-Warn Build, 4-Tier Tests, Coverage"]
-        Eval --> SecGate["0-Token CLI Security Gate\nSemgrep, DevSkim, Gitleaks, OSV, Syft/Grype, License"]
-        SecGate -->|Compact Errors, Cycle < 5| Enricher
-    end
-
-    SecGate -->|All Green| DAST["Optional Live DAST\nOWASP ZAP + Nuclei"]
-    DAST --> Gate2{"HUMAN GATE 2\nApprove Diff & Report?"}
-    Gate2 -->|"#ai-pin / #ai-ignore"| RAG["Living Memory\ncodebase-rag"]
-    RAG --> Enricher
-
-    Gate2 -->|Signed Off| CIGate["Master CI Gate\nci-gate.sh / ci-gate.ps1"]
-    CIGate --> Report["release-report.html\n(--fail-on-gate)"]
-    Report -->|PASSED| Deploy["Pluggable Stage 3 Deploy\nLocal, SSH VM, GCP, AWS, Azure, K8s"]
-    Deploy --> Obs["Grafana + Loki + Prometheus\n+ Tempo + Alloy OTLP"]
-
-    subgraph SRE ["Closed-Loop SRE (Gapless Checkpoints -> sre/slug Branch)"]
-        direction LR
-        Obs --> Fetch["fetch_telemetry.py"]
-        Fetch --> Anom["Prometheus & Alerts"]
-        Fetch --> Logs["Loki Error Streams"]
-        Fetch --> SQL["Postgres > 250ms"]
-    end
-    Anom & Logs & SQL --> QAAgent
-```
+*Click the diagram to open the full high-resolution (`3280×2120`) view.*
 
 > **Risk-Tiered Autonomy:** Trivial docs/typos (**Track S**) and localized bugfixes (**Track M**) skip heavy ADR/BDD ceremony while keeping AST, 0-warning builds, tests, and Gate 2 sign-off intact; features, APIs, schemas, auth, and infra (**Track L**) run the full pipeline above. See [Pipeline, Agents & Token Engineering](./docs/PIPELINE_AND_AGENTS.md).
 

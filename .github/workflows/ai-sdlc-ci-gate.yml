@@ -47,19 +47,11 @@ jobs:
       - name: Publish Release Gate Summary
         if: always()
         run: |
-          {
-            echo "## .NET AI-SDLC CI Gate Summary"
-            TODAY="$(date +%Y-%m-%d)"
-            REP="deployments/reports/$TODAY"
-            if [ -f "$REP/release-report.html" ]; then
-              grep -oE "Release Gate: (PASSED|FAILED)" "$REP/release-report.html" | head -n 1 | sed 's/^/- **Status:** /'
-            fi
-            for f in unittest-results.json coverage-summary.json gitleaks-report.json osv-report.json sbom-summary.json grype-report.json license-report.json; do
-              if [ -f "$REP/$f" ]; then
-                echo "- \`$f\`: present"
-              fi
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
+          TODAY="$(date +%Y-%m-%d)"
+          SUMMARY_MD="deployments/reports/$TODAY/release-summary.md"
+          if [ -f "$SUMMARY_MD" ]; then
+            cat "$SUMMARY_MD" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload HTML Release Quality Gate Report & CycloneDX SBOM
         if: always()
@@ -90,7 +82,7 @@ jobs:
 
       - name: End-to-End .NET Template Compilation, Coverage (>=90%) & Release Report Smoke Test
         run: |
-          python3 ai-automations/scripts/run_dotnet_smoke_test.py --kit-root "$(pwd)"
+          python3 ai-automations/scripts/run_dotnet_template_smoke.py --kit-root "$(pwd)"
 
   windows-powershell-parity:
     runs-on: windows-latest

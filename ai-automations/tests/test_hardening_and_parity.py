@@ -283,6 +283,13 @@ class TestPrincipalHardening(unittest.TestCase):
         )
         self.assertLess(always_on_chars, 6500, f"Always-on rules regressed in token size: {always_on_chars} chars")
 
+        # 8. Every script path referenced inside GitHub Actions workflows must exist on disk
+        import re as _re
+
+        wf_text = (KIT_ROOT / ".github" / "workflows" / "ai-sdlc-ci-gate.yml").read_text(encoding="utf-8")
+        for script_rel in _re.findall(r"(?:ai-automations|deployments)/[A-Za-z0-9_./-]+\.(?:py|sh|ps1)", wf_text):
+            self.assertTrue((KIT_ROOT / script_rel).is_file(), f"Workflow references missing script: {script_rel}")
+
     def test_claude_code_pre_tool_use_hook_compatibility(self) -> None:
         hook_script = SRC_HOOKS / "pre_write_ast_gate.py"
         # Claude Code Write payload violating SA1402

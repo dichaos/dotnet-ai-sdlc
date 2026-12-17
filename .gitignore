@@ -10,6 +10,8 @@ node_modules/
 /reports/
 deployments/reports/20*/
 deployments/reports/latest-release.html
+.agents/.cache/
+.agents/.metrics/
 temp_*.html
 .DS_Store
 Thumbs.db

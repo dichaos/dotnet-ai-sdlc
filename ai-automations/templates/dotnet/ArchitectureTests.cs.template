@@ -9,7 +9,8 @@ using Xunit;
 namespace App.Architecture.Tests
 {
     /// <summary>
-    /// Replace Assembly anchors below with your actual Api, Domain, Application, and Infrastructure types.
+    /// Replace Assembly anchors below with your actual Api, Domain, and Application types.
+    /// Guard assertions below prevent tests from passing vacuously if anchors are left unconfigured.
     /// </summary>
     public class ArchitectureTests
     {
@@ -19,12 +20,22 @@ namespace App.Architecture.Tests
         private static readonly Assembly ApplicationAssembly = typeof(ArchitectureTests).Assembly;
 
         [Fact]
+        public void AssemblyAnchors_MustBeConfiguredToProductionAssemblies()
+        {
+            var testAssembly = typeof(ArchitectureTests).Assembly;
+            Assert.NotEqual(testAssembly, ApiAssembly);
+            Assert.NotEqual(testAssembly, DomainAssembly);
+            Assert.NotEqual(testAssembly, ApplicationAssembly);
+        }
+
+        [Fact]
         public void AllControllers_MustInheritFromControllerBase()
         {
             var controllerTypes = ApiAssembly.GetTypes()
                 .Where(t => t.IsClass && !t.IsAbstract && t.Name.EndsWith("Controller", StringComparison.Ordinal))
                 .ToList();
 
+            Assert.NotEmpty(controllerTypes);
             foreach (var type in controllerTypes)
             {
                 Assert.True(
@@ -40,6 +51,7 @@ namespace App.Architecture.Tests
                 .Where(t => t.IsClass && !t.IsAbstract && typeof(ControllerBase).IsAssignableFrom(t))
                 .ToList();
 
+            Assert.NotEmpty(controllerTypes);
             foreach (var type in controllerTypes)
             {
                 Assert.True(
@@ -58,6 +70,7 @@ namespace App.Architecture.Tests
                 .Where(t => t.IsClass && !t.IsAbstract && typeof(ControllerBase).IsAssignableFrom(t))
                 .ToList();
 
+            Assert.NotEmpty(controllerTypes);
             foreach (var controller in controllerTypes)
             {
                 var actions = controller.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly)
@@ -81,6 +94,7 @@ namespace App.Architecture.Tests
                 .Where(t => t.IsClass && !t.IsAbstract && typeof(ControllerBase).IsAssignableFrom(t))
                 .ToList();
 
+            Assert.NotEmpty(controllerTypes);
             foreach (var controller in controllerTypes)
             {
                 var ctors = controller.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
@@ -117,6 +131,7 @@ namespace App.Architecture.Tests
                     t.Namespace.Contains(".Services", StringComparison.Ordinal)))
                 .ToList();
 
+            Assert.NotEmpty(targetTypes);
             var flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
             foreach (var type in targetTypes)
             {
@@ -133,6 +148,7 @@ namespace App.Architecture.Tests
         public void DomainAssembly_MustNotDependOnEfCoreOrAspNetCore()
         {
             var referenced = DomainAssembly.GetReferencedAssemblies();
+            Assert.NotEmpty(referenced);
             var hasForbidden = referenced.Any(a =>
                 a.Name != null && (
                     a.Name.Contains("EntityFramework", StringComparison.OrdinalIgnoreCase) ||
@@ -166,16 +182,5 @@ namespace App.Architecture.Tests
                 }
             }
         }
-
-        // Optional NetArchTest.Rules example (add PackageReference Include="NetArchTest.Rules"):
-        // [Fact]
-        // public void Domain_ShouldNotHaveDependencyOnInfrastructureOrApi()
-        // {
-        //     var result = NetArchTest.Rules.Types.InAssembly(DomainAssembly)
-        //         .ShouldNot()
-        //         .HaveDependencyOnAny("Microsoft.EntityFrameworkCore", "Microsoft.AspNetCore")
-        //         .GetResult();
-        //     Assert.True(result.IsSuccessful);
-        // }
     }
 }

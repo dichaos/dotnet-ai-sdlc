@@ -4,7 +4,6 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("local", "remote")]
     [string]$Target = "local",
     [switch]$SkipDeploy,
     [switch]$WithPreAgents,

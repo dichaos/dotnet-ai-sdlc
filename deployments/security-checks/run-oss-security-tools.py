@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """100% Free Open-Source DevSecOps Tool Runner & Normalizer for .NET Projects.
 
-Executes (natively on PATH or via optional Docker fallback) and normalizes into report JSONs:
+Executes (natively on PATH or via version-pinned Docker fallbacks) and normalizes into report JSONs:
   - Gitleaks (MIT secret scanning) -> gitleaks-report.json
-  - Microsoft DevSkim (MIT C# security linter SARIF) -> devskim-report.json
+  - Microsoft DevSkim (MIT C# security linter SARIF) -> devskim-report.json + devskim-raw.sarif.json
   - Google OSV-Scanner (Apache-2.0 lockfile CVE audit) -> osv-report.json
   - Anchore Syft (Apache-2.0 CycloneDX SBOM) -> sbom.cdx.json + sbom-summary.json
-  - Anchore Grype (Apache-2.0 SBOM/filesystem vuln scan) -> grype-report.json
+  - Anchore Grype (Apache-2.0 SBOM/filesystem vuln scan) -> grype-report.json + grype.sarif
   - ProjectDiscovery Nuclei (MIT fast template DAST) -> nuclei-report.json
+
+Hardening guarantees:
+  - Version-pinned Docker images (no floating `:latest` tags).
+  - Fail-closed subprocess error checks (scanner crashes / network outages NEVER pass silently).
+  - Strict CI mode (`--strict-ci` or `AI_SDLC_STRICT_CI=true`): missing mandatory scanners fail instead of skipping.
 """
 
 from __future__ import annotations
@@ -20,17 +25,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
+ORCH_DIR = Path(__file__).resolve().parents[2] / "ai-automations" / "orchestration"
+if str(ORCH_DIR) not in sys.path:
+    sys.path.insert(0, str(ORCH_DIR))
 
-def load_config(repo_root: Path) -> Dict[str, Any]:
-    cfg = repo_root / "ai-automations" / "rules" / "devsecops.config.json"
-    if cfg.is_file():
-        try:
-            data = json.loads(cfg.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except json.JSONDecodeError:
-            pass
-    return {}
+from ai_sdlc_common import PINNED_IMAGES, is_ci_strict, load_devsecops_config  # noqa: E402
 
 
 def parse_gitleaks_json(raw: str) -> Dict[str, Any]:
@@ -126,10 +125,12 @@ def parse_osv_json(raw: str) -> Dict[str, Any]:
 def parse_syft_cyclonedx(raw: str) -> Dict[str, Any]:
     components: List[Dict[str, Any]] = []
     spec_version = ""
+    valid_json = False
     text = raw.strip()
     if text.startswith("{"):
         try:
             data = json.loads(text)
+            valid_json = isinstance(data, dict) and ("bomFormat" in data or "components" in data)
             spec_version = str(data.get("specVersion", "1.5"))
             components = list(data.get("components") or [])
         except json.JSONDecodeError:
@@ -137,7 +138,7 @@ def parse_syft_cyclonedx(raw: str) -> Dict[str, Any]:
     return {
         "tool": "Anchore Syft (CycloneDX SBOM)",
         "skipped": False,
-        "passed": True,
+        "passed": valid_json,
         "spec_version": spec_version,
         "component_count": len(components),
     }
@@ -204,11 +205,26 @@ def parse_nuclei_jsonl(raw: str) -> Dict[str, Any]:
     }
 
 
-def _skipped(tool_name: str, reason: str) -> Dict[str, Any]:
+def _skipped(tool_name: str, reason: str, strict_missing: bool = False) -> Dict[str, Any]:
+    if strict_missing:
+        return {
+            "tool": tool_name,
+            "skipped": False,
+            "passed": False,
+            "error": f"Mandatory tool unavailable in strict CI mode: {reason}",
+            "reason": reason,
+        }
     return {"tool": tool_name, "skipped": True, "passed": True, "reason": reason}
 
 
-def run_gitleaks(repo_root: Path, use_docker: bool = False) -> Dict[str, Any]:
+def _mark_execution_error(rep: Dict[str, Any], returncode: int, stderr: str) -> Dict[str, Any]:
+    rep["passed"] = False
+    rep["exit_code"] = returncode
+    rep["error"] = f"Scanner failed with exit code {returncode}: {(stderr or '').strip()[-400:]}"
+    return rep
+
+
+def run_gitleaks(repo_root: Path, use_docker: bool = False, strict_ci: bool = False) -> Dict[str, Any]:
     bin_path = shutil.which("gitleaks")
     docker_bin = shutil.which("docker")
     is_git = (repo_root / ".git").exists()
@@ -221,56 +237,78 @@ def run_gitleaks(repo_root: Path, use_docker: bool = False) -> Dict[str, Any]:
         rep = parse_gitleaks_json(res.stdout)
         rep["engine"] = "native"
         if res.returncode not in (0, 1):
-            rep["passed"] = False
-            rep["stderr"] = res.stderr[-400:]
+            return _mark_execution_error(rep, res.returncode, res.stderr)
         return rep
     if use_docker and docker_bin:
         docker_args = ["detect", "--source", "/src", "--report-format", "json", "--report-path", "-"]
         if not is_git:
             docker_args.append("--no-git")
         res = subprocess.run(
-            [docker_bin, "run", "--rm", "-v", f"{repo_root.resolve()}:/src:ro", "ghcr.io/gitleaks/gitleaks:latest", *docker_args],
+            [docker_bin, "run", "--rm", "-v", f"{repo_root.resolve()}:/src:ro", PINNED_IMAGES["gitleaks"], *docker_args],
             capture_output=True,
             text=True,
         )
         rep = parse_gitleaks_json(res.stdout)
         rep["engine"] = "docker"
+        if res.returncode not in (0, 1):
+            return _mark_execution_error(rep, res.returncode, res.stderr)
         return rep
-    return _skipped("Gitleaks", "gitleaks not installed (run ai-automations/scripts/install-oss-tools.sh)")
+    return _skipped("Gitleaks", "gitleaks not installed (run ai-automations/scripts/install-oss-tools.sh)", strict_missing=strict_ci)
 
 
-def run_devskim(repo_root: Path, output_dir: Path) -> Dict[str, Any]:
+def run_devskim(repo_root: Path, output_dir: Path, strict_ci: bool = False) -> Dict[str, Any]:
     bin_path = shutil.which("devskim")
     if not bin_path:
-        return _skipped("Microsoft DevSkim", "devskim CLI not installed (dotnet tool install -g Microsoft.CST.DevSkim.CLI)")
+        return _skipped(
+            "Microsoft DevSkim",
+            "devskim CLI not installed (dotnet tool install -g Microsoft.CST.DevSkim.CLI)",
+            strict_missing=False,  # Optional when no C# solution exists yet
+        )
     sarif_path = output_dir / "devskim-raw.sarif.json"
-    subprocess.run(
+    res = subprocess.run(
         [bin_path, "analyze", "--source-code", str(repo_root), "--output-file", str(sarif_path), "--file-format", "sarif"],
         cwd=repo_root,
         capture_output=True,
         text=True,
     )
     raw = sarif_path.read_text(encoding="utf-8", errors="ignore") if sarif_path.is_file() else ""
-    return parse_devskim_sarif(raw)
+    rep = parse_devskim_sarif(raw)
+    if res.returncode != 0 and not raw.strip().startswith("{"):
+        return _mark_execution_error(rep, res.returncode, res.stderr)
+    return rep
 
 
-def run_osv_scanner(repo_root: Path, use_docker: bool = False) -> Dict[str, Any]:
+def run_osv_scanner(repo_root: Path, use_docker: bool = False, strict_ci: bool = False) -> Dict[str, Any]:
     bin_path = shutil.which("osv-scanner")
     docker_bin = shutil.which("docker")
     if bin_path:
         res = subprocess.run([bin_path, "scan", "-r", str(repo_root), "--format", "json"], cwd=repo_root, capture_output=True, text=True)
-        return parse_osv_json(res.stdout)
+        rep = parse_osv_json(res.stdout)
+        rep["engine"] = "native"
+        # OSV-Scanner exit codes: 0=clean, 1=vulns found, 128=no packages found
+        if res.returncode not in (0, 1, 128) or (res.returncode in (0, 1) and not res.stdout.strip().startswith("{")):
+            return _mark_execution_error(rep, res.returncode, res.stderr)
+        return rep
     if use_docker and docker_bin:
         res = subprocess.run(
-            [docker_bin, "run", "--rm", "-v", f"{repo_root.resolve()}:/src:ro", "ghcr.io/google/osv-scanner:latest", "scan", "-r", "/src", "--format", "json"],
+            [docker_bin, "run", "--rm", "-v", f"{repo_root.resolve()}:/src:ro", PINNED_IMAGES["osv_scanner"], "scan", "-r", "/src", "--format", "json"],
             capture_output=True,
             text=True,
         )
-        return parse_osv_json(res.stdout)
-    return _skipped("OSV-Scanner", "osv-scanner not installed (run ai-automations/scripts/install-oss-tools.sh)")
+        rep = parse_osv_json(res.stdout)
+        rep["engine"] = "docker"
+        if res.returncode not in (0, 1, 128) or (res.returncode in (0, 1) and not res.stdout.strip().startswith("{")):
+            return _mark_execution_error(rep, res.returncode, res.stderr)
+        return rep
+    return _skipped("OSV-Scanner", "osv-scanner not installed (run ai-automations/scripts/install-oss-tools.sh)", strict_missing=strict_ci)
 
 
-def run_syft_and_grype(repo_root: Path, output_dir: Path, use_docker: bool = False) -> tuple[Dict[str, Any], Dict[str, Any]]:
+def run_syft_and_grype(
+    repo_root: Path,
+    output_dir: Path,
+    use_docker: bool = False,
+    strict_ci: bool = False,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
     syft_bin = shutil.which("syft")
     grype_bin = shutil.which("grype")
     docker_bin = shutil.which("docker")
@@ -280,22 +318,31 @@ def run_syft_and_grype(repo_root: Path, output_dir: Path, use_docker: bool = Fal
         res = subprocess.run([syft_bin, str(repo_root), "-o", f"cyclonedx-json={sbom_path}"], capture_output=True, text=True)
         sbom_raw = sbom_path.read_text(encoding="utf-8", errors="ignore") if sbom_path.is_file() else res.stdout
         sbom_summary = parse_syft_cyclonedx(sbom_raw)
+        sbom_summary["engine"] = "native"
+        if res.returncode != 0 or not sbom_summary["passed"]:
+            sbom_summary = _mark_execution_error(sbom_summary, res.returncode, res.stderr)
     elif use_docker and docker_bin:
         res = subprocess.run(
-            [docker_bin, "run", "--rm", "-v", f"{repo_root.resolve()}:/src:ro", "anchore/syft:latest", "/src", "-o", "cyclonedx-json"],
+            [docker_bin, "run", "--rm", "-v", f"{repo_root.resolve()}:/src:ro", PINNED_IMAGES["syft"], "/src", "-o", "cyclonedx-json"],
             capture_output=True,
             text=True,
         )
         if res.stdout.strip().startswith("{"):
             sbom_path.write_text(res.stdout, encoding="utf-8")
         sbom_summary = parse_syft_cyclonedx(res.stdout)
+        sbom_summary["engine"] = "docker"
+        if res.returncode != 0 or not sbom_summary["passed"]:
+            sbom_summary = _mark_execution_error(sbom_summary, res.returncode, res.stderr)
     else:
-        sbom_summary = _skipped("Anchore Syft (CycloneDX SBOM)", "syft not installed (run ai-automations/scripts/install-oss-tools.sh)")
+        sbom_summary = _skipped("Anchore Syft (CycloneDX SBOM)", "syft not installed (run ai-automations/scripts/install-oss-tools.sh)", strict_missing=strict_ci)
 
     target = f"sbom:{sbom_path}" if sbom_path.is_file() else f"dir:{repo_root}"
     if grype_bin:
         res = subprocess.run([grype_bin, target, "-o", "json"], capture_output=True, text=True)
         grype_rep = parse_grype_json(res.stdout)
+        grype_rep["engine"] = "native"
+        if res.returncode != 0 or not res.stdout.strip().startswith("{"):
+            grype_rep = _mark_execution_error(grype_rep, res.returncode, res.stderr)
     elif use_docker and docker_bin:
         docker_target = "sbom:/out/sbom.cdx.json" if sbom_path.is_file() else "dir:/src"
         res = subprocess.run(
@@ -307,7 +354,7 @@ def run_syft_and_grype(repo_root: Path, output_dir: Path, use_docker: bool = Fal
                 f"{repo_root.resolve()}:/src:ro",
                 "-v",
                 f"{output_dir.resolve()}:/out:ro",
-                "anchore/grype:latest",
+                PINNED_IMAGES["grype"],
                 docker_target,
                 "-o",
                 "json",
@@ -316,8 +363,11 @@ def run_syft_and_grype(repo_root: Path, output_dir: Path, use_docker: bool = Fal
             text=True,
         )
         grype_rep = parse_grype_json(res.stdout)
+        grype_rep["engine"] = "docker"
+        if res.returncode != 0 or not res.stdout.strip().startswith("{"):
+            grype_rep = _mark_execution_error(grype_rep, res.returncode, res.stderr)
     else:
-        grype_rep = _skipped("Anchore Grype", "grype not installed (run ai-automations/scripts/install-oss-tools.sh)")
+        grype_rep = _skipped("Anchore Grype", "grype not installed (run ai-automations/scripts/install-oss-tools.sh)", strict_missing=strict_ci)
 
     return sbom_summary, grype_rep
 
@@ -329,14 +379,20 @@ def run_nuclei(target_url: str, enabled: bool = False, use_docker: bool = False)
     docker_bin = shutil.which("docker")
     if nuclei_bin:
         res = subprocess.run([nuclei_bin, "-u", target_url, "-jsonl", "-silent"], capture_output=True, text=True)
-        return parse_nuclei_jsonl(res.stdout)
+        rep = parse_nuclei_jsonl(res.stdout)
+        if res.returncode != 0:
+            return _mark_execution_error(rep, res.returncode, res.stderr)
+        return rep
     if use_docker and docker_bin:
         res = subprocess.run(
-            [docker_bin, "run", "--rm", "projectdiscovery/nuclei:latest", "-u", target_url, "-jsonl", "-silent"],
+            [docker_bin, "run", "--rm", PINNED_IMAGES["nuclei"], "-u", target_url, "-jsonl", "-silent"],
             capture_output=True,
             text=True,
         )
-        return parse_nuclei_jsonl(res.stdout)
+        rep = parse_nuclei_jsonl(res.stdout)
+        if res.returncode != 0:
+            return _mark_execution_error(rep, res.returncode, res.stderr)
+        return rep
     return _skipped("Nuclei", "nuclei not installed")
 
 
@@ -345,18 +401,20 @@ def run_all_oss_tools(
     output_dir: Path,
     use_docker: bool = False,
     target_url: str = "",
+    strict_ci: bool = False,
 ) -> Dict[str, Any]:
     repo_root = repo_root.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    cfg = load_config(repo_root)
+    cfg = load_devsecops_config(repo_root)
     oss_cfg = cfg.get("oss_tools") or {}
-    eff_docker = use_docker or bool(oss_cfg.get("use_docker_fallbacks", False))
+    eff_strict = strict_ci or is_ci_strict()
+    eff_docker = use_docker or bool(oss_cfg.get("use_docker_fallbacks", False)) or eff_strict
 
-    gitleaks_rep = run_gitleaks(repo_root, use_docker=eff_docker) if oss_cfg.get("enable_gitleaks", True) else _skipped("Gitleaks", "disabled")
-    devskim_rep = run_devskim(repo_root, output_dir) if oss_cfg.get("enable_devskim", True) else _skipped("Microsoft DevSkim", "disabled")
-    osv_rep = run_osv_scanner(repo_root, use_docker=eff_docker) if oss_cfg.get("enable_osv_scanner", True) else _skipped("OSV-Scanner", "disabled")
+    gitleaks_rep = run_gitleaks(repo_root, use_docker=eff_docker, strict_ci=eff_strict) if oss_cfg.get("enable_gitleaks", True) else _skipped("Gitleaks", "disabled")
+    devskim_rep = run_devskim(repo_root, output_dir, strict_ci=eff_strict) if oss_cfg.get("enable_devskim", True) else _skipped("Microsoft DevSkim", "disabled")
+    osv_rep = run_osv_scanner(repo_root, use_docker=eff_docker, strict_ci=eff_strict) if oss_cfg.get("enable_osv_scanner", True) else _skipped("OSV-Scanner", "disabled")
     if oss_cfg.get("enable_syft_sbom", True) or oss_cfg.get("enable_grype", True):
-        sbom_rep, grype_rep = run_syft_and_grype(repo_root, output_dir, use_docker=eff_docker)
+        sbom_rep, grype_rep = run_syft_and_grype(repo_root, output_dir, use_docker=eff_docker, strict_ci=eff_strict)
     else:
         sbom_rep = _skipped("Anchore Syft (CycloneDX SBOM)", "disabled")
         grype_rep = _skipped("Anchore Grype", "disabled")
@@ -373,6 +431,7 @@ def run_all_oss_tools(
     passed = all(s.get("passed", True) for s in sections)
     return {
         "passed": passed,
+        "strict_ci": eff_strict,
         "gitleaks": gitleaks_rep,
         "devskim": devskim_rep,
         "osv_scanner": osv_rep,
@@ -387,10 +446,17 @@ def main() -> int:
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--output-dir", type=Path, default=Path("reports"))
     parser.add_argument("--use-docker", action="store_true")
+    parser.add_argument("--strict-ci", action="store_true", help="Fail closed if mandatory OSS security tools are unavailable.")
     parser.add_argument("--target-url", default="")
     args = parser.parse_args()
 
-    res = run_all_oss_tools(args.repo_root, args.output_dir, use_docker=args.use_docker, target_url=args.target_url)
+    res = run_all_oss_tools(
+        args.repo_root,
+        args.output_dir,
+        use_docker=args.use_docker,
+        target_url=args.target_url,
+        strict_ci=args.strict_ci,
+    )
     print(json.dumps(res, indent=2))
     return 0 if res["passed"] else 1
 

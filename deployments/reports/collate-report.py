@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Collates .NET Test Pyramid (.trx), Python Unittest JSON, Coverlet Coverage,
+"""Collates .NET Test Pyramid (.trx), Python Unittest JSON, Coverlet Coverage (Line + Branch),
 Stryker.NET Mutation Testing, Gitleaks Secrets, Microsoft DevSkim, Opengrep/Semgrep SAST,
 NuGet/npm SCA, OSV-Scanner, Syft CycloneDX SBOM, Grype, Zero-Copyleft License Audit,
-.NET LTS Dependency Freshness, OWASP ZAP & Nuclei DAST, and Grafana/Loki/Prometheus/Alloy
-topology into a unified self-contained HTML Release Quality Gate Report.
+.NET LTS Dependency Freshness, OWASP ZAP & Nuclei DAST, and Grafana/Loki/Prometheus/Tempo/Alloy
+topology into a unified self-contained HTML Release Quality Gate Report + Markdown Step Summary.
 """
 
 from __future__ import annotations
@@ -20,12 +20,13 @@ from typing import Any, Dict, List
 
 
 def _load_json(path: Path) -> Dict[str, Any]:
+    """Reads UTF-8 or UTF-8-BOM JSON cleanly (handles Windows PowerShell Out-File BOM)."""
     if path.is_file():
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
                 return data
-        except json.JSONDecodeError:
+        except (OSError, json.JSONDecodeError):
             pass
     return {}
 
@@ -69,7 +70,7 @@ def parse_trx_reports(search_dir: Path) -> Dict[str, Any]:
     ns = {"trx": "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"}
     for trx in trx_files:
         try:
-            root = ET.fromstring(trx.read_text(encoding="utf-8", errors="ignore"))
+            root = ET.fromstring(trx.read_text(encoding="utf-8-sig", errors="ignore"))
         except ET.ParseError:
             continue
 
@@ -128,26 +129,42 @@ def evaluate_release_gate(
     sast: Dict[str, Any],
     zap: Dict[str, Any],
     nuclei: Dict[str, Any],
+    sbom: Dict[str, Any] | None = None,
+    vitest: Dict[str, Any] | None = None,
+    allow_zero_tests: bool = False,
 ) -> tuple[bool, List[str]]:
     reasons: List[str] = []
+    vitest_total = int((vitest or {}).get("numTotalTests", 0) or 0)
+    vitest_failed = int((vitest or {}).get("numFailedTests", 0) or 0)
+    total_executed = trx.get("total", 0) + (py_tests.get("total", 0) if py_tests else 0) + vitest_total
+
+    if not allow_zero_tests and total_executed == 0:
+        reasons.append("No automated tests executed (0 tests found across .NET TRX, Python, and Vitest)")
     if trx.get("failed", 0) > 0:
         reasons.append(f".NET tests failed ({trx['failed']})")
+    if vitest_failed > 0:
+        reasons.append(f"Frontend Vitest tests failed ({vitest_failed})")
     if py_tests and (py_tests.get("failed", 0) > 0 or py_tests.get("errors", 0) > 0):
         reasons.append(f"Python verification tests failed ({py_tests.get('failed', 0) + py_tests.get('errors', 0)})")
     if cov and not cov.get("passed", True):
-        reasons.append(f"Coverage below threshold ({cov.get('overall_line_coverage_pct')}%)")
+        reasons.append(
+            f"Coverage gate failed (line={cov.get('overall_line_coverage_pct')}%, "
+            f"branch={cov.get('overall_branch_coverage_pct', 'N/A')}%)"
+        )
     if stryker and not stryker.get("skipped", False) and not stryker.get("passed", True):
         reasons.append(f"Stryker.NET mutation score below threshold ({stryker.get('mutation_score_pct')}%)")
     if gitleaks and not gitleaks.get("skipped", False) and not gitleaks.get("passed", True):
-        reasons.append(f"Gitleaks detected secret leak(s) ({gitleaks.get('finding_count', 0)})")
+        reasons.append(f"Gitleaks detected secret leak(s) or error ({gitleaks.get('finding_count', 0)})")
     if devskim and not devskim.get("skipped", False) and not devskim.get("passed", True):
         reasons.append(f"DevSkim blocking findings ({devskim.get('blocking_count', 0)})")
     if sca and not sca.get("passed", True):
-        reasons.append(f"Blocking SCA vulnerabilities ({sca.get('blocking_count', 0)})")
+        reasons.append(f"Blocking SCA vulnerabilities or scanner errors ({sca.get('blocking_count', 0)} CVEs)")
     if osv and not osv.get("skipped", False) and not osv.get("passed", True):
-        reasons.append(f"OSV-Scanner CVEs detected ({osv.get('vulnerability_count', 0)})")
+        reasons.append(f"OSV-Scanner CVEs or error detected ({osv.get('vulnerability_count', 0)})")
+    if sbom and not sbom.get("skipped", False) and not sbom.get("passed", True):
+        reasons.append("Syft CycloneDX SBOM generation failed")
     if grype and not grype.get("skipped", False) and not grype.get("passed", True):
-        reasons.append(f"Grype blocking CVEs detected ({grype.get('blocking_count', 0)})")
+        reasons.append(f"Grype blocking CVEs or error detected ({grype.get('blocking_count', 0)})")
     if lic and not lic.get("passed", True):
         reasons.append(f"Forbidden copyleft licenses ({lic.get('forbidden_copyleft_count', 0)})")
     if sast and not sast.get("skipped", False) and sast.get("results"):
@@ -172,6 +189,7 @@ def collate_release_report(
     report_dir: Path,
     repo_root: Path | None = None,
     project_name: str = "",
+    allow_zero_tests: bool = False,
 ) -> str:
     report_dir = report_dir.resolve()
     root = repo_root.resolve() if repo_root else report_dir.parents[2] if len(report_dir.parents) >= 3 else Path.cwd()
@@ -201,7 +219,22 @@ def collate_release_report(
     vitest = _load_json(report_dir / "vitest-results.json")
 
     gate_passed, reasons = evaluate_release_gate(
-        trx, py_tests, cov, stryker, gitleaks, devskim, sca, osv, grype, lic, sast, zap, nuclei
+        trx,
+        py_tests,
+        cov,
+        stryker,
+        gitleaks,
+        devskim,
+        sca,
+        osv,
+        grype,
+        lic,
+        sast,
+        zap,
+        nuclei,
+        sbom=sbom_sum,
+        vitest=vitest,
+        allow_zero_tests=allow_zero_tests,
     )
     gate_label = "Release Gate: PASSED" if gate_passed else "Release Gate: FAILED"
     gate_color = "#10b981" if gate_passed else "#ef4444"
@@ -221,6 +254,14 @@ def collate_release_report(
             return _badge(None, skipped=True)
         return _badge(data.get("passed", True) if ok_override is None else ok_override)
 
+    def _status_text(data: Dict[str, Any], ok_override: bool | None = None) -> str:
+        if not data:
+            return "N/A"
+        if data.get("skipped"):
+            return "SKIPPED"
+        ok = data.get("passed", True) if ok_override is None else ok_override
+        return "PASS" if ok else "FAIL"
+
     sast_count = len(sast.get("results", [])) if sast else 0
     total_tests = trx["total"] + (py_tests.get("total", 0) if py_tests else 0) + int(vitest.get("numTotalTests", 0) or 0)
     passed_tests = trx["passed"] + (py_tests.get("passed", 0) if py_tests else 0) + int(vitest.get("numPassedTests", 0) or 0)
@@ -228,32 +269,38 @@ def collate_release_report(
     sbom_count = sbom_sum.get("component_count", 0) if sbom_sum and not sbom_sum.get("skipped") else "N/A"
     mutation_val = f"{stryker.get('mutation_score_pct', 'N/A')}%" if stryker and not stryker.get("skipped") else "SKIPPED"
     secrets_count = gitleaks.get("finding_count", 0) if gitleaks and not gitleaks.get("skipped") else "SKIPPED"
+    branch_cov_text = (
+        f" &bull; Branch: {cov.get('overall_branch_coverage_pct')}%"
+        if cov and cov.get("total_branches", 0) > 0
+        else ""
+    )
 
     oss_matrix_rows = [
-        ("SAST / Architecture", "Opengrep / Semgrep CLI / Docker", _row_status(sast, ok_override=(sast_count == 0) if sast else None), f"{sast_count} findings", sast.get("reason", "OWASP Top 10 + SOLID + Custom Rules")),
-        ("SAST (C# Roslyn/SARIF)", "Microsoft DevSkim (MIT)", _row_status(devskim), f"{devskim.get('finding_count', 0)} findings ({devskim.get('blocking_count', 0)} err)" if devskim and not devskim.get("skipped") else "0", devskim.get("reason", "Microsoft.CST.DevSkim.CLI")),
-        ("Secrets Detection", "Gitleaks (MIT)", _row_status(gitleaks), f"{secrets_count} leaks" if isinstance(secrets_count, int) else "N/A", gitleaks.get("reason", "Repo & history secret scan")),
-        ("Mutation Testing", "Stryker.NET (Apache-2.0)", _row_status(stryker), mutation_val, stryker.get("reason", f"Killed={stryker.get('killed', 0)}, Survived={stryker.get('survived', 0)}")),
-        ("SCA (.NET / npm)", "dotnet list --vulnerable / npm audit", _row_status(sca), f"{sca.get('blocking_count', 0)} blocking CVEs" if sca else "N/A", "NuGet & npm advisory check"),
-        ("SCA Lockfile DB", "Google OSV-Scanner (Apache-2.0)", _row_status(osv), f"{osv.get('vulnerability_count', 0)} vulns" if osv and not osv.get("skipped") else "N/A", osv.get("reason", "Google OSV advisory DB")),
-        ("SBOM Generator", "Anchore Syft (CycloneDX)", _row_status(sbom_sum), f"{sbom_count} components" if sbom_sum and not sbom_sum.get("skipped") else "N/A", sbom_sum.get("reason", f"CycloneDX v{sbom_sum.get('spec_version', '1.5')}")),
-        ("SBOM / FS Vuln Scan", "Anchore Grype (Apache-2.0)", _row_status(grype), f"{grype.get('blocking_count', 0)} blocking / {grype.get('total_matches', 0)} total" if grype and not grype.get("skipped") else "N/A", grype.get("reason", "Scans generated CycloneDX SBOM")),
-        ("License Compliance", "Zero-Copyleft Auditor", _row_status(lic), f"{lic.get('forbidden_copyleft_count', 0)} copyleft" if lic else "N/A", "Blocks GPL/AGPL; audits NuGet .nuspec & npm"),
-        ("Lifecycle & LTS", ".NET EOL & Outdated Auditor", _row_status(deps), f"{(deps.get('summary') or {}).get('nuget_outdated_count', 0)} outdated" if deps else "N/A", f"Frameworks: {', '.join(deps.get('target_frameworks', [])) or 'N/A'}"),
-        ("DAST (OpenAPI)", "OWASP ZAP", _row_status(zap, ok_override=True if zap and not zap.get("skipped") and not any("ZAP" in r for r in reasons) else None), str(len(zap.get("site", [])) if zap and not zap.get("skipped") else 0) + " sites", zap.get("reason", str(dev_cfg.get("openapi_url", "")))),
-        ("DAST (Surface)", "ProjectDiscovery Nuclei (MIT)", _row_status(nuclei), f"{nuclei.get('finding_count', 0)} findings" if nuclei and not nuclei.get("skipped") else "N/A", nuclei.get("reason", "HTTP template security probes")),
-        ("Frontend Lint", "Oxlint (--deny-warnings)", _row_status(oxlint) if oxlint else _badge(None), "Checked" if oxlint else "No SPA", "Runs automatically when frontend_path is set"),
+        ("SAST / Architecture", "Semgrep / Opengrep", _row_status(sast, ok_override=(sast_count == 0) if sast else None), _status_text(sast, ok_override=(sast_count == 0) if sast else None), f"{sast_count} findings", sast.get("reason", "OWASP Top 10 + SOLID + Custom Rules")),
+        ("SAST (C# Roslyn/SARIF)", "Microsoft DevSkim (MIT)", _row_status(devskim), _status_text(devskim), f"{devskim.get('finding_count', 0)} findings ({devskim.get('blocking_count', 0)} err)" if devskim and not devskim.get("skipped") else "0", devskim.get("reason", "Microsoft.CST.DevSkim.CLI")),
+        ("Secrets Detection", "Gitleaks (MIT)", _row_status(gitleaks), _status_text(gitleaks), f"{secrets_count} leaks" if isinstance(secrets_count, int) else "N/A", gitleaks.get("error") or gitleaks.get("reason", "Repo & history secret scan")),
+        ("Mutation Testing", "Stryker.NET (Apache-2.0)", _row_status(stryker), _status_text(stryker), mutation_val, stryker.get("reason", f"Killed={stryker.get('killed', 0)}, Survived={stryker.get('survived', 0)}")),
+        ("SCA (.NET / npm)", "dotnet list --vulnerable / npm audit", _row_status(sca), _status_text(sca), f"{sca.get('blocking_count', 0)} blocking CVEs" if sca else "N/A", "NuGet & npm advisory check"),
+        ("SCA Lockfile DB", "Google OSV-Scanner (Apache-2.0)", _row_status(osv), _status_text(osv), f"{osv.get('vulnerability_count', 0)} vulns" if osv and not osv.get("skipped") else "N/A", osv.get("error") or osv.get("reason", "Google OSV advisory DB")),
+        ("SBOM Generator", "Anchore Syft (CycloneDX)", _row_status(sbom_sum), _status_text(sbom_sum), f"{sbom_count} components" if sbom_sum and not sbom_sum.get("skipped") else "N/A", sbom_sum.get("error") or sbom_sum.get("reason", f"CycloneDX v{sbom_sum.get('spec_version', '1.5')}")),
+        ("SBOM / FS Vuln Scan", "Anchore Grype (Apache-2.0)", _row_status(grype), _status_text(grype), f"{grype.get('blocking_count', 0)} blocking / {grype.get('total_matches', 0)} total" if grype and not grype.get("skipped") else "N/A", grype.get("error") or grype.get("reason", "Scans generated CycloneDX SBOM")),
+        ("License Compliance", "Zero-Copyleft Transitive Auditor", _row_status(lic), _status_text(lic), f"{lic.get('forbidden_copyleft_count', 0)} copyleft ({lic.get('total_packages_audited', 0)} pkgs)" if lic else "N/A", "Audits SBOM + NuGet lockfiles + npm transitive graphs"),
+        ("Lifecycle & LTS", ".NET EOL & Outdated Auditor", _row_status(deps), _status_text(deps), f"{(deps.get('summary') or {}).get('nuget_outdated_count', 0)} outdated" if deps else "N/A", f"Frameworks: {', '.join(deps.get('target_frameworks', [])) or 'N/A'}"),
+        ("DAST (OpenAPI)", "OWASP ZAP", _row_status(zap, ok_override=True if zap and not zap.get("skipped") and not any("ZAP" in r for r in reasons) else None), _status_text(zap, ok_override=True if zap and not zap.get("skipped") and not any("ZAP" in r for r in reasons) else None), str(len(zap.get("site", [])) if zap and not zap.get("skipped") else 0) + " sites", zap.get("reason", str(dev_cfg.get("openapi_url", "")))),
+        ("DAST (Surface)", "ProjectDiscovery Nuclei (MIT)", _row_status(nuclei), _status_text(nuclei), f"{nuclei.get('finding_count', 0)} findings" if nuclei and not nuclei.get("skipped") else "N/A", nuclei.get("reason", "HTTP template security probes")),
+        ("Frontend Lint", "Oxlint (--deny-warnings)", _row_status(oxlint) if oxlint else _badge(None), _status_text(oxlint) if oxlint else "N/A", "Checked" if oxlint else "No SPA", "Runs automatically when frontend_path is set"),
     ]
     matrix_html = "".join(
         f"<tr><td>{html.escape(cat)}</td><td><strong>{html.escape(tool)}</strong></td><td>{badge}</td>"
         f"<td><code>{html.escape(str(metric))}</code></td><td>{html.escape(str(note))}</td></tr>"
-        for cat, tool, badge, metric, note in oss_matrix_rows
+        for cat, tool, badge, _st, metric, note in oss_matrix_rows
     )
 
     cov_rows = "".join(
         f"<tr><td>{html.escape(str(a.get('assembly')))}</td>"
         f"<td>{a.get('lines_covered')}/{a.get('lines_total')}</td>"
-        f"<td><strong>{a.get('line_coverage_pct')}%</strong></td></tr>"
+        f"<td><strong>{a.get('line_coverage_pct')}%</strong></td>"
+        f"<td>{a.get('branch_coverage_pct', 'N/A')}%</td></tr>"
         for a in cov.get("assemblies", [])
     )
 
@@ -283,6 +330,7 @@ def collate_release_report(
     .badge {{ display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }}
     .pass {{ background: #065f46; color: #a7f3d0; }}
     .fail {{ background: #7f1d1d; color: #fecaca; }}
+    .error {{ background: #7f1d1d; color: #fecaca; }}
     .skip {{ background: #78350f; color: #fde68a; }}
     .neutral {{ background: #334155; color: #cbd5e1; }}
     table {{ width: 100%; border-collapse: collapse; margin-top: 10px; }}
@@ -308,9 +356,9 @@ def collate_release_report(
         <div>.NET TRX: {trx["passed"]}/{trx["total"]} &bull; Python: {py_tests.get("passed", 0)}/{py_tests.get("total", 0)}</div>
       </div>
       <div class="card">
-        <h2>Line Coverage</h2>
+        <h2>Line &amp; Branch Coverage</h2>
         <div class="metric">{cov.get("overall_line_coverage_pct", "N/A")}%</div>
-        <div>{_badge(cov.get("passed") if cov else None)} (Min: {cov.get("min_threshold_pct", 90)}%)</div>
+        <div>{_badge(cov.get("passed") if cov else None)} (Min: {cov.get("min_threshold_pct", 90)}%){branch_cov_text}</div>
       </div>
       <div class="card">
         <h2>Mutation (Stryker.NET)</h2>
@@ -351,13 +399,14 @@ def collate_release_report(
     </div>
 
     <div class="card" style="margin-bottom: 24px;">
-      <h2>Observability &amp; Deployment Topology (Grafana + Loki + Prometheus + Alloy OTLP)</h2>
+      <h2>Observability &amp; Deployment Topology (Grafana + Loki + Prometheus + Tempo + Alloy OTLP)</h2>
       <table>
         <tbody>
           <tr><th>Deploy Target</th><td>{html.escape(str(dep_cfg.get("deploy_target", "local")))} ({html.escape(str(dep_cfg.get("target_host", "localhost")))}) &bull; DB Engine: <code>{html.escape(str(dev_cfg.get("db_engine", "postgres")))}</code></td></tr>
           <tr><th>Grafana</th><td><code>{html.escape(str(dev_cfg.get("grafana_url", "http://localhost:3000")))}</code></td></tr>
-          <tr><th>Loki</th><td><code>{html.escape(str(dev_cfg.get("loki_url", "http://localhost:3100")))}</code></td></tr>
-          <tr><th>Prometheus</th><td><code>{html.escape(str(dev_cfg.get("prometheus_url", "http://localhost:9090")))}</code></td></tr>
+          <tr><th>Loki (Logs)</th><td><code>{html.escape(str(dev_cfg.get("loki_url", "http://localhost:3100")))}</code></td></tr>
+          <tr><th>Prometheus (Metrics)</th><td><code>{html.escape(str(dev_cfg.get("prometheus_url", "http://localhost:9090")))}</code></td></tr>
+          <tr><th>Tempo (Traces)</th><td><code>{html.escape(str(dev_cfg.get("tempo_url", "http://localhost:3200")))}</code></td></tr>
           <tr><th>Grafana Alloy (OTLP)</th><td><code>http://localhost:4317</code> (gRPC) / <code>http://localhost:4318</code> (HTTP)</td></tr>
           <tr><th>OpenAPI DAST Target</th><td><code>{html.escape(str(dev_cfg.get("openapi_url", "N/A")))}</code> (mode=<code>{html.escape(str(dev_cfg.get("dast_mode", "if-running")))}</code>)</td></tr>
         </tbody>
@@ -366,7 +415,7 @@ def collate_release_report(
 
     {f'''<div class="card" style="margin-bottom: 24px;">
       <h2>Cobertura Per-Assembly Coverage</h2>
-      <table><thead><tr><th>Assembly</th><th>Lines</th><th>Coverage</th></tr></thead><tbody>{cov_rows}</tbody></table>
+      <table><thead><tr><th>Assembly</th><th>Lines</th><th>Line %</th><th>Branch %</th></tr></thead><tbody>{cov_rows}</tbody></table>
     </div>''' if cov_rows else ""}
 
     {f'''<div class="card" style="margin-bottom: 24px;">
@@ -381,6 +430,26 @@ def collate_release_report(
     report_dir.mkdir(parents=True, exist_ok=True)
     out_file = report_dir / "release-report.html"
     out_file.write_text(html_doc, encoding="utf-8")
+
+    # Emit Markdown summary for GitHub Actions $GITHUB_STEP_SUMMARY
+    md_lines = [
+        f"## {eff_name} — {gate_label}",
+        f"- **Generated:** {generated_at}",
+        f"- **Tests Passed:** `{passed_tests} / {total_tests}` (.NET TRX: `{trx['passed']}/{trx['total']}`, Python: `{py_tests.get('passed', 0)}/{py_tests.get('total', 0)}`)",
+        f"- **Line Coverage:** `{cov.get('overall_line_coverage_pct', 'N/A')}%` (Branch: `{cov.get('overall_branch_coverage_pct', 'N/A')}%`)",
+    ]
+    if reasons:
+        md_lines.append(f"- **Blocking Reasons:** {'; '.join(reasons)}")
+    md_lines.extend(
+        [
+            "",
+            "| Stage / Pillar | OSS Tool | Status | Metric |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for cat, tool, _badge_html, st_txt, metric, _note in oss_matrix_rows:
+        md_lines.append(f"| {cat} | {tool} | **{st_txt}** | `{metric}` |")
+    (report_dir / "release-summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
     if report_dir.parent.name == "reports" or report_dir.name[:4].isdigit():
         latest = report_dir.parent / "latest-release.html"
@@ -397,9 +466,15 @@ def main() -> int:
     parser.add_argument("--project-name", default="")
     parser.add_argument("--open", action="store_true")
     parser.add_argument("--fail-on-gate", action="store_true")
+    parser.add_argument("--allow-zero-tests", action="store_true")
     args = parser.parse_args()
 
-    out_file = collate_release_report(args.report_dir, repo_root=args.repo_root, project_name=args.project_name)
+    out_file = collate_release_report(
+        args.report_dir,
+        repo_root=args.repo_root,
+        project_name=args.project_name,
+        allow_zero_tests=args.allow_zero_tests,
+    )
     if args.open and out_file:
         webbrowser.open(Path(out_file).resolve().as_uri())
     if args.fail_on_gate and out_file and Path(out_file).is_file():

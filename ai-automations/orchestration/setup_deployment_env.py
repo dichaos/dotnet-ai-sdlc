@@ -332,6 +332,10 @@ def apply_configuration(
     discovery: Dict[str, Any],
     project_name: Optional[str] = None,
     deploy_target: str = "local",
+    deploy_provider: Optional[str] = None,
+    deploy_command: str = "",
+    post_deploy_health_url: str = "",
+    env_name: str = "",
     target_host: str = "localhost",
     ssh_port: int = 22,
     ssh_user: str = "",
@@ -344,6 +348,7 @@ def apply_configuration(
     prometheus_url: str = "http://localhost:9090",
     loki_url: str = "http://localhost:3100",
     grafana_url: str = "http://localhost:3000",
+    tempo_url: str = "http://localhost:3200",
     no_frontend: bool = False,
     db_engine: Optional[str] = None,
     pg_container: Optional[str] = None,
@@ -416,6 +421,7 @@ def apply_configuration(
             "prometheus_url": prometheus_url,
             "loki_url": loki_url,
             "grafana_url": grafana_url,
+            "tempo_url": tempo_url,
             "db_engine": eff_db_engine,
             "pg_container": eff_pg_ctr,
             "pg_user": eff_pg_user,
@@ -453,10 +459,29 @@ def apply_configuration(
 
     deploy_cfg_path = repo_root / "deployments" / "deploy" / "deploy.config.json"
     deploy_cfg = _read_json(deploy_cfg_path)
+    eff_provider = deploy_provider or (
+        "docker-compose-local"
+        if deploy_target == "local"
+        else ("custom-command" if deploy_command else "docker-compose-ssh")
+    )
+    environments = dict(deploy_cfg.get("environments") or {})
+    if env_name:
+        environments[env_name] = {
+            "deploy_provider": eff_provider,
+            "deploy_command": deploy_command,
+            "post_deploy_health_url": post_deploy_health_url,
+            "target_host": target_host,
+            "ssh_port": int(ssh_port),
+            "ssh_user": ssh_user,
+            "remote_path": remote_path or f"/opt/{eff_name.lower()}",
+        }
     deploy_cfg.update(
         {
             "project_name": eff_name,
             "deploy_target": deploy_target,
+            "deploy_provider": eff_provider,
+            "deploy_command": deploy_command,
+            "post_deploy_health_url": post_deploy_health_url,
             "target_host": target_host,
             "ssh_port": int(ssh_port),
             "ssh_user": ssh_user,
@@ -475,6 +500,8 @@ def apply_configuration(
             "prometheus_url": prometheus_url,
             "loki_url": loki_url,
             "grafana_url": grafana_url,
+            "tempo_url": tempo_url,
+            "environments": environments,
         }
     )
     deploy_cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -509,7 +536,24 @@ def main() -> int:
     parser.add_argument("--discover-only", action="store_true", help="Only inspect and emit JSON topology without writing.")
     parser.add_argument("--write", action="store_true", help="Write devsecops.config.json and deploy.config.json.")
     parser.add_argument("--project-name", default=None)
-    parser.add_argument("--deploy-target", choices=["local", "remote"], default="local")
+    parser.add_argument("--deploy-target", default="local", help="Target name (local, remote, staging, prod, cloud)")
+    parser.add_argument(
+        "--deploy-provider",
+        choices=[
+            "docker-compose-local",
+            "docker-compose-ssh",
+            "gcp-cloud-run",
+            "aws-ecs",
+            "azure-container-apps",
+            "kubernetes-helm",
+            "custom-command",
+        ],
+        default=None,
+        help="Stage 3 deployment provider (local Compose, SSH VM, or GCP/AWS/Azure/K8s/Custom IaC)",
+    )
+    parser.add_argument("--deploy-command", default="", help="Command executed for cloud/higher-environment deployments")
+    parser.add_argument("--post-deploy-health-url", default="", help="Public/internal readiness URL probed after cloud deploy")
+    parser.add_argument("--env-name", default="", help="Optional named environment key under deploy.config.json.environments (e.g., staging, prod)")
     parser.add_argument("--target-host", default="localhost")
     parser.add_argument("--ssh-port", type=int, default=22)
     parser.add_argument("--ssh-user", default="")
@@ -544,6 +588,10 @@ def main() -> int:
             discovery=discovery,
             project_name=args.project_name,
             deploy_target=args.deploy_target,
+            deploy_provider=args.deploy_provider,
+            deploy_command=args.deploy_command,
+            post_deploy_health_url=args.post_deploy_health_url,
+            env_name=args.env_name,
             target_host=args.target_host,
             ssh_port=args.ssh_port,
             ssh_user=args.ssh_user,

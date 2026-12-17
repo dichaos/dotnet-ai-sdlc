@@ -241,6 +241,116 @@ class TestPyramidGateAndDeployChecks(unittest.TestCase):
             self.assertIn("Release Gate: FAILED", html_fail)
             self.assertIn("Gitleaks detected secret leak", html_fail)
 
+    def test_triad_evaluator_blocks_skipped_tests_inverted_pyramid_and_missing_locks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tdir = root / "tests"
+            tdir.mkdir(parents=True)
+            # Skipped and commented-out tests must NOT satisfy min_tests
+            (tdir / "CalcUnitTests.cs").write_text(
+                '// [Fact] public void Commented() {}\n[Fact(Skip = "later")] public void Skipped() {}\n[Fact] public void RealOne() {}\n',
+                encoding="utf-8",
+            )
+            (tdir / "Calc.feature").write_text(
+                "Feature: Calc\n  Scenario: One\n    Given a\n  Scenario: Two\n    Given b\n",
+                encoding="utf-8",
+            )
+            plan = {
+                "unit": {"required": True, "min_tests": 1, "target_files": ["tests/CalcUnitTests.cs"], "na_reason": ""},
+                "integration": {"required": False, "min_tests": 0, "target_files": [], "na_reason": "Pure math"},
+                "architecture": {"required": False, "min_tests": 0, "target_files": [], "na_reason": "No new layers"},
+                "bdd": {"required": True, "min_tests": 2, "target_files": ["tests/Calc.feature"], "na_reason": ""},
+            }
+            plan_path = root / "plan.json"
+            lock_path = root / ".agents" / "triad-gate1-plan.lock.json"
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
+            lock_pyramid_plan(plan_path, lock_path)
+
+            # Inverted pyramid (unit=1 < bdd=2) must fail
+            rep_inv = run_evaluation(root, plan_lock_path=lock_path, explicit_files=[])
+            self.assertFalse(rep_inv["pyramid_passed"])
+            self.assertTrue(any("Inverted pyramid" in v for v in rep_inv["violations"]))
+
+            # Missing locks with require_locks=True must fail closed
+            rep_req = run_evaluation(root, lock_path=root / "missing.lock.json", explicit_files=[], require_locks=True)
+            self.assertFalse(rep_req["gate1_integrity_passed"])
+            self.assertFalse(rep_req["all_green"])
+
+    def test_coverage_branch_threshold_and_empty_assemblies_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_path = root / "coverage-summary.json"
+            xml_path = root / "coverage.cobertura.xml"
+            xml_path.write_text(
+                """<coverage><packages><package name="App.Domain"><classes><class name="C" filename="C.cs">
+                <lines>
+                  <line number="1" hits="1" branch="true" condition-coverage="50% (1/2)"/>
+                  <line number="2" hits="1"/>
+                </lines></class></classes></package></packages></coverage>""",
+                encoding="utf-8",
+            )
+            res = check_cov_mod.evaluate_coverage(root, out_path, min_line_pct=90.0, min_branch_pct=80.0)
+            self.assertFalse(res["passed"])
+            self.assertEqual(res["overall_branch_coverage_pct"], 50.0)
+
+            # All assemblies excluded must NOT pass vacuously
+            res_empty = check_cov_mod.evaluate_coverage(root, out_path, min_line_pct=90.0, exclude_patterns=["*"])
+            self.assertFalse(res_empty["passed"])
+
+    def test_collate_report_blocks_zero_tests_and_handles_utf8_bom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rep_dir = Path(tmp) / "deployments" / "reports" / "2026-12-17"
+            rep_dir.mkdir(parents=True)
+            # Write UTF-8 BOM JSON (simulating Windows PowerShell Out-File -Encoding utf8)
+            (rep_dir / "sca-report.json").write_bytes(b"\xef\xbb\xbf" + json.dumps({"passed": True, "blocking_count": 0}).encode("utf-8"))
+            html_zero = Path(report_mod.collate_release_report(rep_dir, repo_root=Path(tmp), project_name="ZeroTestApp")).read_text(encoding="utf-8")
+            self.assertIn("Release Gate: FAILED", html_zero)
+            self.assertIn("No automated tests executed", html_zero)
+            self.assertTrue((rep_dir / "release-summary.md").is_file())
+
+    def test_transitive_license_audit_from_sbom_and_package_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir(parents=True)
+            (out_dir / "sbom.cdx.json").write_text(
+                json.dumps(
+                    {
+                        "bomFormat": "CycloneDX",
+                        "specVersion": "1.5",
+                        "components": [
+                            {"name": "SneakyTransitivePkg", "version": "1.2.3", "purl": "pkg:nuget/SneakyTransitivePkg@1.2.3", "licenses": [{"license": {"id": "GPL-3.0-only"}}]}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep = lic_mod.run_license_audit(root, out_dir)
+            self.assertFalse(rep["passed"])
+            self.assertEqual(rep["forbidden_copyleft_count"], 1)
+
+    def test_pinned_images_and_hardened_observability_deploy_configs(self) -> None:
+        from ai_sdlc_common import PINNED_IMAGES
+
+        for name, img in PINNED_IMAGES.items():
+            self.assertNotIn(":latest", img, f"Security image '{name}' must not use floating :latest tag: {img}")
+            self.assertIn(":", img, f"Security image '{name}' must be pinned to an explicit version tag: {img}")
+
+        loki_txt = (KIT_ROOT / "ai-automations" / "observability" / "loki-config.yaml").read_text(encoding="utf-8")
+        self.assertIn("retention_enabled: true", loki_txt)
+
+        obs_compose = (KIT_ROOT / "ai-automations" / "observability" / "docker-compose.observability.yml").read_text(encoding="utf-8")
+        self.assertIn("OBSERVABILITY_BIND_HOST:-127.0.0.1", obs_compose)
+        self.assertIn("grafana/tempo:", obs_compose)
+        self.assertIn("prometheus_data:/prometheus", obs_compose)
+
+        alloy_txt = (KIT_ROOT / "ai-automations" / "observability" / "config.alloy").read_text(encoding="utf-8")
+        self.assertIn("otelcol.exporter.otlp.tempo", alloy_txt)
+
+        deploy_sh = (KIT_ROOT / "deployments" / "deploy" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('--exclude ".env*"', deploy_sh.replace('--exclude ".env.*"', '--exclude ".env*"'))
+        self.assertIn("printf '%q'", deploy_sh)
+
 
 if __name__ == "__main__":
     unittest.main()

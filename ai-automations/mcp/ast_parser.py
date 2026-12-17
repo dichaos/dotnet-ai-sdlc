@@ -16,9 +16,20 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+ORCH_DIR = Path(__file__).resolve().parents[1] / "orchestration"
+if str(ORCH_DIR) not in sys.path:
+    sys.path.insert(0, str(ORCH_DIR))
+
+from ai_sdlc_common import (  # noqa: E402
+    load_devsecops_config,
+    normalize_layer_boundaries,
+    strip_csharp_comments,
+)
 
 try:
     from tree_sitter import Language, Node, Parser
@@ -286,20 +297,7 @@ AST_ENGINE = AstParserEngine()
 
 def load_guardrail_config(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     """Loads optional AST guardrail overrides from ai-automations/rules/devsecops.config.json."""
-    search_bases = [repo_root] if repo_root else []
-    search_bases.extend([Path.cwd(), Path.cwd().parent])
-    for base in search_bases:
-        if base is None:
-            continue
-        cfg = base / "ai-automations" / "rules" / "devsecops.config.json"
-        if cfg.is_file():
-            try:
-                data = json.loads(cfg.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-            except (OSError, json.JSONDecodeError):
-                pass
-    return {}
+    return load_devsecops_config(repo_root=repo_root)
 
 
 def audit_source_guardrails(
@@ -308,6 +306,7 @@ def audit_source_guardrails(
     banned_imports: List[str] | None = None,
     max_ts_types: int = 8,
     repo_root: Optional[Path] = None,
+    require_tree_sitter: bool = True,
 ) -> Dict[str, Any]:
     """Audits source code against .NET / TypeScript architectural and modularity guardrails.
 
@@ -329,12 +328,25 @@ def audit_source_guardrails(
     )
 
     if norm_path.endswith(".cs") and not norm_path.endswith((".feature.cs", ".g.cs", ".Designer.cs")):
+        if require_tree_sitter and not HAS_TREE_SITTER:
+            violations.append(
+                "AST Engine Unavailable: tree-sitter / tree-sitter-c-sharp is not installed in the active Python environment. "
+                "Install requirements.txt so SA1402 and CQRS guardrails cannot be silently bypassed."
+            )
+            return {
+                "target_path": norm_path,
+                "passed": False,
+                "violation_count": len(violations),
+                "violations": violations,
+                "top_level_types": top_level_types,
+            }
+
         cs_banned = (
             banned_imports
             if banned_imports is not None
             else list(cfg.get("banned_csharp_imports", DEFAULT_CS_BANNED_IMPORTS))
         )
-        layer_boundaries = cfg.get("layer_boundaries", [])
+        layer_boundaries = normalize_layer_boundaries(cfg.get("layer_boundaries"))
 
         analysis = AST_ENGINE.parse_csharp(code)
         effective_imports = list(analysis.imports)
@@ -351,23 +363,22 @@ def audit_source_guardrails(
                     violations.append(f"Banned Import Violation in '{norm_path}': '{imp}' is forbidden.{hint}")
 
             for rule in layer_boundaries:
-                if isinstance(rule, dict):
-                    path_matches = rule.get("source_path_contains", [])
-                    forbidden_prefixes = rule.get("forbidden_imports", [])
-                    if any(seg in norm_path for seg in path_matches):
-                        for fp in forbidden_prefixes:
-                            if imp == fp or imp.startswith(f"{fp}."):
-                                violations.append(
-                                    f"ArchitectureTests Violation in '{norm_path}': module must NEVER reference '{imp}'."
-                                )
+                path_matches = rule.get("source_path_contains", [])
+                forbidden_prefixes = rule.get("forbidden_imports", [])
+                if any(seg in f"/{norm_path}" or seg in norm_path for seg in path_matches):
+                    for fp in forbidden_prefixes:
+                        if imp == fp or imp.startswith(f"{fp}."):
+                            violations.append(
+                                f"Layer Boundary Violation in '{norm_path}': module must NEVER reference '{imp}'."
+                            )
 
-        # Domain layer isolation check
+        # Default Domain layer isolation check (if not already covered by layer_boundaries)
         if "/Domain/" in f"/{norm_path}" or ".Domain/" in norm_path:
             for imp in effective_imports:
                 if imp.startswith("Microsoft.EntityFrameworkCore") or imp.startswith("Microsoft.AspNetCore"):
-                    violations.append(
-                        f"Layer Boundary Violation in '{norm_path}': Domain layer cannot import '{imp}'."
-                    )
+                    msg = f"Layer Boundary Violation in '{norm_path}': Domain layer cannot import '{imp}'."
+                    if not any(imp in v and "Layer Boundary Violation" in v for v in violations):
+                        violations.append(msg)
 
         top_types = [t for t in analysis.types if t.is_top_level]
         top_level_types = [{"kind": t.kind, "name": t.name, "line": t.line} for t in top_types]
@@ -385,16 +396,23 @@ def audit_source_guardrails(
                 "Use EF Core via segregated I*Queries / IReadDbContext / IWriteDbContext or an injected factory."
             )
 
-        # CQRS & SOLID structural guardrails
+        # CQRS & SOLID structural guardrails (comment-stripped; allows interface I*DbContext, blocks concrete *DbContext)
         if not is_test_or_migration:
-            if "/Controllers/" in f"/{norm_path}" and re.search(r"\b[A-Za-z0-9_]*DbContext\s+[A-Za-z_]", code):
-                violations.append(
-                    f"CQRS/SOLID Violation in '{norm_path}': Controllers must NEVER inject concrete DbContext classes. "
-                    "Inject segregated I*Queries interfaces and command dispatchers/handlers."
-                )
+            uncommented = strip_csharp_comments(code)
+            if "/Controllers/" in f"/{norm_path}":
+                for match in re.finditer(r"\b([A-Za-z0-9_]*DbContext)\s+[A-Za-z_]", uncommented):
+                    ctx_type = match.group(1)
+                    # Ignore C# interface naming convention (IReadDbContext, IAppDbContext, etc.)
+                    if len(ctx_type) >= 2 and ctx_type[0] == "I" and ctx_type[1].isupper():
+                        continue
+                    violations.append(
+                        f"CQRS/SOLID Violation in '{norm_path}': Controllers must NEVER inject concrete DbContext '{ctx_type}'. "
+                        "Inject segregated I*Queries interfaces and command dispatchers/handlers."
+                    )
+                    break
             if norm_path.endswith(("QueryHandler.cs", "Queries.cs")):
-                if re.search(r"\bI[A-Za-z0-9_]*WriteDbContext\b", code) or any(
-                    tok in code for tok in (".SaveChanges(", ".SaveChangesAsync(")
+                if re.search(r"\bI[A-Za-z0-9_]*WriteDbContext\b", uncommented) or any(
+                    tok in uncommented for tok in (".SaveChanges(", ".SaveChangesAsync(")
                 ):
                     violations.append(
                         f"CQRS Read/Write Violation in '{norm_path}': Query handlers and *Queries classes must be strictly read-only. "
@@ -402,6 +420,17 @@ def audit_source_guardrails(
                     )
 
     elif norm_path.endswith((".ts", ".tsx")) and not norm_path.endswith(".d.ts"):
+        if require_tree_sitter and not HAS_TREE_SITTER:
+            violations.append(
+                "AST Engine Unavailable: tree-sitter / tree-sitter-typescript is not installed in the active Python environment."
+            )
+            return {
+                "target_path": norm_path,
+                "passed": False,
+                "violation_count": len(violations),
+                "violations": violations,
+                "top_level_types": top_level_types,
+            }
         ts_banned = (
             banned_imports
             if banned_imports is not None

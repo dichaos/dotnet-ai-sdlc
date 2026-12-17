@@ -5,10 +5,12 @@ Called by `triad-evaluator-agent` (or directly in lean single-session mode)
 during every Triad cycle to verify:
 1. Gate-1 approved `.feature` immutability via SHA-256 lockfile (`--lock-feature`).
 2. Gate-1 approved 4-Tier Test Pyramid Plan immutability + completeness (`--lock-plan`),
-   making missing Unit/Integration/Architecture/BDD test tiers a hard blocking failure.
-3. Tree-Sitter AST guardrails across modified `.cs`/`.ts`/`.tsx` files (`ast_parser.py`).
-4. `.NET` build (`0` warnings enforced via `Directory.Build.props` or `devsecops.config.json`).
-5. Targeted feature BDD / unit test command + full repository test suite regression gate.
+   making missing Unit/Integration/Architecture/BDD test tiers, skipped/commented-out tests,
+   or inverted pyramid shapes (`unit < bdd`) hard blocking failures.
+3. Optional `--require-locks` fail-closed verification so deleting lockfiles cannot bypass Gate 1.
+4. Tree-Sitter AST guardrails across modified `.cs`/`.ts`/`.tsx` files (`ast_parser.py`).
+5. `.NET` build (`0` warnings enforced via `Directory.Build.props` or `devsecops.config.json`).
+6. Targeted feature BDD / unit test command + full repository test suite regression gate.
 """
 
 from __future__ import annotations
@@ -17,10 +19,12 @@ import argparse
 import glob
 import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -28,7 +32,13 @@ MCP_DIR = Path(__file__).resolve().parents[1] / "mcp"
 if str(MCP_DIR) not in sys.path:
     sys.path.insert(0, str(MCP_DIR))
 
-from ast_parser import audit_source_guardrails
+from ai_sdlc_common import (  # noqa: E402
+    discover_solution,
+    load_devsecops_config,
+    read_json_file,
+    strip_csharp_comments,
+)
+from ast_parser import audit_source_guardrails  # noqa: E402
 
 DEFAULT_FEATURE_LOCK = Path(".agents/triad-gate1.lock.json")
 DEFAULT_PLAN_LOCK = Path(".agents/triad-gate1-plan.lock.json")
@@ -40,28 +50,12 @@ def sha256_file(path: Path) -> str:
 
 
 def load_pipeline_config(config_path: Path) -> Dict[str, Any]:
-    if config_path.is_file():
-        try:
-            data = json.loads(config_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except json.JSONDecodeError:
-            pass
-    return {}
+    return load_devsecops_config(config_path=config_path)
 
 
 def resolve_default_solution(repo_root: Path, cfg: Dict[str, Any]) -> str:
-    configured = str(cfg.get("solution_path", "")).strip()
-    if configured and (repo_root / configured).is_file():
-        return configured
-    for ext in ("*.sln", "*.slnx"):
-        matches = sorted(repo_root.glob(ext))
-        if matches:
-            return matches[0].relative_to(repo_root).as_posix()
-        deep_matches = sorted(repo_root.rglob(ext))
-        if deep_matches:
-            return deep_matches[0].relative_to(repo_root).as_posix()
-    return ""
+    found = discover_solution(repo_root, cfg)
+    return found.relative_to(repo_root).as_posix() if found else ""
 
 
 def resolve_default_bdd_project(repo_root: Path, cfg: Dict[str, Any]) -> str:
@@ -77,6 +71,13 @@ def resolve_default_bdd_project(repo_root: Path, cfg: Dict[str, Any]) -> str:
     return ""
 
 
+def _resolve_locked_path(raw_path: str, repo_root: Path | None) -> Path:
+    p = Path(raw_path)
+    if p.is_absolute() or repo_root is None:
+        return p
+    return repo_root / p
+
+
 def lock_feature_spec(feature_path: Path, lock_path: Path) -> Dict[str, Any]:
     """Locks a Human Gate 1 approved .feature file so the Fixer cannot weaken it."""
     if not feature_path.is_file():
@@ -88,11 +89,15 @@ def lock_feature_spec(feature_path: Path, lock_path: Path) -> Dict[str, Any]:
     return lock_data
 
 
-def verify_feature_lock(lock_path: Path) -> List[str]:
+def verify_feature_lock(lock_path: Path, repo_root: Path | None = None, require_lock: bool = False) -> List[str]:
     if not lock_path.is_file():
+        if require_lock:
+            return [f"Gate-1 Integrity Violation: Required feature lockfile '{lock_path}' is missing."]
         return []
-    lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
-    feature_path = Path(lock_data["feature_path"])
+    lock_data = read_json_file(lock_path)
+    if not lock_data or "feature_path" not in lock_data or "sha256" not in lock_data:
+        return [f"Gate-1 Integrity Violation: Malformed feature lockfile '{lock_path}'."]
+    feature_path = _resolve_locked_path(str(lock_data["feature_path"]), repo_root)
     if not feature_path.is_file():
         return [f"Gate-1 Integrity Violation: Approved feature file '{feature_path}' was deleted."]
     current_hash = sha256_file(feature_path)
@@ -118,9 +123,9 @@ def lock_pyramid_plan(plan_path: Path, lock_path: Path) -> Dict[str, Any]:
     """Locks the Human Gate 1 approved 4-tier Test Pyramid Plan JSON."""
     if not plan_path.is_file():
         raise FileNotFoundError(f"Gate-1 pyramid plan not found: {plan_path}")
-    raw = json.loads(plan_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("Gate-1 pyramid plan must be a JSON object.")
+    raw = read_json_file(plan_path)
+    if not raw:
+        raise ValueError("Gate-1 pyramid plan must be a valid JSON object.")
     tiers = _extract_tiers(raw)
     missing_keys = [t for t in PYRAMID_TIERS if t not in tiers]
     if missing_keys:
@@ -139,11 +144,15 @@ def lock_pyramid_plan(plan_path: Path, lock_path: Path) -> Dict[str, Any]:
     return lock_data
 
 
-def verify_pyramid_plan_lock(lock_path: Path) -> List[str]:
+def verify_pyramid_plan_lock(lock_path: Path, repo_root: Path | None = None, require_lock: bool = False) -> List[str]:
     if not lock_path.is_file():
+        if require_lock:
+            return [f"Gate-1 Plan Integrity Violation: Required pyramid plan lockfile '{lock_path}' is missing."]
         return []
-    lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
-    plan_path = Path(lock_data["plan_path"])
+    lock_data = read_json_file(lock_path)
+    if not lock_data or "plan_path" not in lock_data or "sha256" not in lock_data:
+        return [f"Gate-1 Plan Integrity Violation: Malformed pyramid plan lockfile '{lock_path}'."]
+    plan_path = _resolve_locked_path(str(lock_data["plan_path"]), repo_root)
     if not plan_path.is_file():
         return [f"Gate-1 Plan Integrity Violation: Approved plan '{plan_path}' was deleted."]
     if sha256_file(plan_path) != lock_data["sha256"]:
@@ -154,18 +163,29 @@ def verify_pyramid_plan_lock(lock_path: Path) -> List[str]:
 
 
 def _count_tests_in_file(file_path: Path) -> int:
+    """Counts active (non-commented, non-skipped) tests in C#, Gherkin .feature, and TS/JS files."""
     text = file_path.read_text(encoding="utf-8", errors="ignore")
     ext = file_path.suffix.lower()
     if ext == ".cs":
-        facts = len(re.findall(r"\[Fact(?:\s*\([^\)]*\))?\]", text))
-        theories = len(re.findall(r"\[Theory(?:\s*\([^\)]*\))?\]", text))
-        inlines = len(re.findall(r"\[InlineData\s*\(", text))
-        # Each [Theory] with InlineData contributes max(1, inline count) scenarios; pure [Fact] is 1 each.
-        return facts + (inlines if inlines >= theories and theories > 0 else theories)
+        clean = strip_csharp_comments(text)
+        # Exclude [Fact(Skip = ...)] and [Theory(Skip = ...)] so skipped tests cannot game counts
+        facts = [
+            m for m in re.finditer(r"\[Fact(?:\s*\(([^\)]*)\))?\]", clean)
+            if "skip" not in (m.group(1) or "").lower()
+        ]
+        theories = [
+            m for m in re.finditer(r"\[Theory(?:\s*\(([^\)]*)\))?\]", clean)
+            if "skip" not in (m.group(1) or "").lower()
+        ]
+        inlines = len(re.findall(r"\[InlineData\s*\(", clean))
+        theory_count = len(theories)
+        return len(facts) + (inlines if inlines >= theory_count and theory_count > 0 else theory_count)
     if ext == ".feature":
         return len(re.findall(r"^\s*Scenario(?: Outline)?:", text, flags=re.MULTILINE))
     if ext in (".ts", ".tsx", ".js", ".jsx"):
-        return len(re.findall(r"\b(?:it|test)\s*\(", text))
+        clean = strip_csharp_comments(text)
+        # Ignore it.skip( / test.skip(
+        return len(re.findall(r"\b(?:it|test)\s*\(", clean))
     return 0
 
 
@@ -183,16 +203,22 @@ def _resolve_target_files(repo_root: Path, patterns: List[str]) -> List[Path]:
     return sorted(set(resolved))
 
 
-def verify_pyramid_implementation(repo_root: Path, lock_path: Path) -> tuple[bool, Dict[str, Any], List[str]]:
-    """Verifies every required tier in the locked Gate-1 Test Pyramid Plan has concrete tests on disk."""
+def verify_pyramid_implementation(
+    repo_root: Path,
+    lock_path: Path,
+    require_lock: bool = False,
+) -> tuple[bool, Dict[str, Any], List[str]]:
+    """Verifies every required tier in the locked Gate-1 Test Pyramid Plan has active tests & valid shape."""
     if not lock_path.is_file():
+        if require_lock:
+            return False, {}, [f"Gate-1 Plan Integrity Violation: Required pyramid plan lockfile '{lock_path}' is missing."]
         return True, {}, []
 
-    lock_errors = verify_pyramid_plan_lock(lock_path)
+    lock_errors = verify_pyramid_plan_lock(lock_path, repo_root=repo_root, require_lock=require_lock)
     if lock_errors:
         return False, {}, lock_errors
 
-    lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+    lock_data = read_json_file(lock_path)
     tiers = _extract_tiers(lock_data)
     details: Dict[str, Any] = {}
     violations: List[str] = []
@@ -213,7 +239,6 @@ def verify_pyramid_implementation(repo_root: Path, lock_path: Path) -> tuple[boo
         counted = sum(_count_tests_in_file(f) for f in matched_files)
         tier_passed = bool(matched_files) and counted >= max(1, min_tests)
 
-        # Verify integration tier actually includes integration/contract signals if explicit files exist
         if tier == "integration" and tier_passed and matched_files:
             combined = "\n".join(f.read_text(encoding="utf-8", errors="ignore") for f in matched_files)
             has_integration_signal = any(
@@ -246,7 +271,7 @@ def verify_pyramid_implementation(repo_root: Path, lock_path: Path) -> tuple[boo
             )
         elif counted < max(1, min_tests):
             violations.append(
-                f"Gate-1 Pyramid Violation: Required tier '{tier}' has {counted} tests, expected >= {min_tests}."
+                f"Gate-1 Pyramid Violation: Required tier '{tier}' has {counted} active tests, expected >= {min_tests}."
             )
 
         details[tier] = {
@@ -256,6 +281,15 @@ def verify_pyramid_implementation(repo_root: Path, lock_path: Path) -> tuple[boo
             "files": [f.relative_to(repo_root).as_posix() if f.is_relative_to(repo_root) else f.as_posix() for f in matched_files],
             "passed": tier_passed,
         }
+
+    # Enforce true pyramid shape (Unit >= BDD) when both tiers are required and implemented
+    u = details.get("unit", {})
+    b = details.get("bdd", {})
+    if u.get("required") and b.get("required") and u.get("found_tests", 0) < b.get("found_tests", 0):
+        violations.append(
+            f"Gate-1 Pyramid Shape Violation: Inverted pyramid detected (unit={u.get('found_tests', 0)} < bdd={b.get('found_tests', 0)}). "
+            "Grow Unit tests without reducing BDD scenarios so Unit >= BDD."
+        )
 
     return len(violations) == 0, details, violations
 
@@ -283,6 +317,95 @@ def collect_modified_files(repo_root: Path) -> List[Path]:
     return paths
 
 
+def extract_compact_diagnostics(
+    build_output: str = "",
+    test_output: str = "",
+    full_suite_output: str = "",
+    violations: List[str] | None = None,
+    max_chars: int = 1600,
+) -> Dict[str, Any]:
+    """Error-first diagnostic compressor: extracts root-cause compiler & test failures (<=400 tokens)."""
+    compiler_errors: List[str] = []
+    seen_err: set[str] = set()
+    for line in build_output.splitlines():
+        m = re.search(r"([^\s]+\.(?:cs|csproj)\(\d+,\d+\):\s*error\s+[A-Z0-9]+:.*)", line)
+        if m:
+            entry = m.group(1).strip()
+            if entry not in seen_err:
+                seen_err.add(entry)
+                compiler_errors.append(entry)
+        elif ": error " in line and len(compiler_errors) < 12:
+            entry = line.strip()
+            if entry not in seen_err:
+                seen_err.add(entry)
+                compiler_errors.append(entry)
+
+    failed_tests: List[str] = []
+    seen_tests: set[str] = set()
+    combined_tests = (test_output + "\n" + full_suite_output).splitlines()
+    for idx, line in enumerate(combined_tests):
+        stripped = line.strip()
+        if re.match(r"^(?:Failed|FAIL:?|\[xUnit\.net.*\]\s+.*\s+\[FAIL\])\s+", stripped):
+            snippet_lines = [stripped]
+            for follow in combined_tests[idx + 1 : idx + 6]:
+                fs = follow.strip()
+                if fs.startswith(("Error Message:", "Expected:", "Actual:", "Assert.", "System.")):
+                    snippet_lines.append(fs[:220])
+            block = " | ".join(snippet_lines)
+            if block not in seen_tests:
+                seen_tests.add(block)
+                failed_tests.append(block)
+
+    vlist = list(violations or [])
+    summary_parts: List[str] = []
+    if vlist:
+        summary_parts.append("VIOLATIONS:\n- " + "\n- ".join(vlist[:8]))
+    if compiler_errors:
+        summary_parts.append("COMPILER_ERRORS:\n- " + "\n- ".join(compiler_errors[:8]))
+    if failed_tests:
+        summary_parts.append("FAILED_TESTS:\n- " + "\n- ".join(failed_tests[:8]))
+    if not summary_parts and (build_output or test_output or full_suite_output):
+        fallback = (build_output or test_output or full_suite_output).strip()
+        summary_parts.append(fallback[-800:])
+
+    compact_text = "\n".join(summary_parts)[:max_chars]
+    return {
+        "compiler_error_count": len(compiler_errors),
+        "compiler_errors": compiler_errors[:10],
+        "failed_test_count": len(failed_tests),
+        "failed_tests": failed_tests[:10],
+        "violation_count": len(vlist),
+        "diagnostic_chars": len(compact_text),
+        "summary": compact_text,
+    }
+
+
+def _record_triad_metric(repo_root: Path, report: Dict[str, Any]) -> None:
+    if os.environ.get("AI_SDLC_DISABLE_METRICS", "").strip().lower() in ("1", "true", "yes"):
+        return
+    try:
+        metrics_dir = repo_root / ".agents" / ".metrics"
+        metrics_dir.mkdir(parents=True, exist_ok=True)
+        diag = report.get("compact_diagnostics") or {}
+        rec = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "all_green": bool(report.get("all_green")),
+            "gate1_ok": bool(report.get("gate1_integrity_passed")),
+            "pyramid_ok": bool(report.get("pyramid_passed")),
+            "ast_ok": bool(report.get("ast_passed")),
+            "build_ok": bool(report.get("build_passed")),
+            "tests_ok": bool(report.get("tests_passed")),
+            "full_suite_ok": bool(report.get("full_suite_passed")),
+            "compiler_error_count": int(diag.get("compiler_error_count", 0)),
+            "failed_test_count": int(diag.get("failed_test_count", 0)),
+            "diagnostic_chars": int(diag.get("diagnostic_chars", 0)),
+        }
+        with (metrics_dir / "triad-runs.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+
+
 def run_evaluation(
     repo_root: Path,
     lock_path: Path | None = None,
@@ -291,6 +414,8 @@ def run_evaluation(
     test_cmd: str = "",
     full_test_cmd: str = "",
     explicit_files: List[Path] | None = None,
+    require_locks: bool = False,
+    record_metrics: bool = False,
 ) -> Dict[str, Any]:
     report: Dict[str, Any] = {
         "all_green": False,
@@ -305,24 +430,46 @@ def run_evaluation(
         "build_output": "",
         "test_output": "",
         "full_suite_output": "",
+        "compact_diagnostics": {},
     }
+
+    def _finalize() -> Dict[str, Any]:
+        report["compact_diagnostics"] = extract_compact_diagnostics(
+            build_output=report["build_output"],
+            test_output=report["test_output"],
+            full_suite_output=report["full_suite_output"],
+            violations=report["violations"],
+        )
+        if record_metrics:
+            _record_triad_metric(repo_root, report)
+        return report
 
     # 1. Verify Human Gate 1 .feature immutability
     if lock_path is not None:
-        lock_errors = verify_feature_lock(lock_path)
+        lock_errors = verify_feature_lock(lock_path, repo_root=repo_root, require_lock=require_locks)
         if lock_errors:
             report["gate1_integrity_passed"] = False
             report["violations"].extend(lock_errors)
-            return report
+            return _finalize()
+    elif require_locks:
+        report["gate1_integrity_passed"] = False
+        report["violations"].append("Gate-1 Integrity Violation: --require-locks set but no feature lock path provided.")
+        return _finalize()
 
-    # 2. Verify Gate-1 4-Tier Test Pyramid Plan immutability + concrete test counts
+    # 2. Verify Gate-1 4-Tier Test Pyramid Plan immutability + active test counts + pyramid shape
     if plan_lock_path is not None:
-        pyr_ok, pyr_details, pyr_violations = verify_pyramid_implementation(repo_root, plan_lock_path)
+        pyr_ok, pyr_details, pyr_violations = verify_pyramid_implementation(
+            repo_root, plan_lock_path, require_lock=require_locks
+        )
         report["pyramid_details"] = pyr_details
         if not pyr_ok:
             report["pyramid_passed"] = False
             report["violations"].extend(pyr_violations)
-            return report
+            return _finalize()
+    elif require_locks:
+        report["pyramid_passed"] = False
+        report["violations"].append("Gate-1 Plan Integrity Violation: --require-locks set but no pyramid plan lock path provided.")
+        return _finalize()
 
     # 3. Tree-Sitter AST Audit across candidate files
     target_files = explicit_files if explicit_files is not None else collect_modified_files(repo_root)
@@ -338,34 +485,34 @@ def run_evaluation(
             report["violations"].extend(ast_res["violations"])
 
     if not report["ast_passed"]:
-        return report
+        return _finalize()
 
     # 4. Compile check (enforces zero warnings via Directory.Build.props / -warnaserror)
     if build_cmd:
         build_res = subprocess.run(shlex.split(build_cmd), cwd=repo_root, capture_output=True, text=True)
-        report["build_output"] = (build_res.stdout + "\n" + build_res.stderr)[-2000:].strip()
+        report["build_output"] = (build_res.stdout + "\n" + build_res.stderr)[-4000:].strip()
         if build_res.returncode != 0:
             report["build_passed"] = False
-            return report
+            return _finalize()
 
     # 5. Targeted Feature-level BDD / unit test execution
     if test_cmd:
         test_res = subprocess.run(shlex.split(test_cmd), cwd=repo_root, capture_output=True, text=True)
-        report["test_output"] = (test_res.stdout + "\n" + test_res.stderr)[-2500:].strip()
+        report["test_output"] = (test_res.stdout + "\n" + test_res.stderr)[-4000:].strip()
         if test_res.returncode != 0:
             report["tests_passed"] = False
-            return report
+            return _finalize()
 
     # 6. Full repository regression test suite
     if full_test_cmd:
         full_res = subprocess.run(shlex.split(full_test_cmd), cwd=repo_root, capture_output=True, text=True)
-        report["full_suite_output"] = (full_res.stdout + "\n" + full_res.stderr)[-2500:].strip()
+        report["full_suite_output"] = (full_res.stdout + "\n" + full_res.stderr)[-4000:].strip()
         if full_res.returncode != 0:
             report["full_suite_passed"] = False
-            return report
+            return _finalize()
 
     report["all_green"] = True
-    return report
+    return _finalize()
 
 
 def main() -> int:
@@ -376,6 +523,7 @@ def main() -> int:
     parser.add_argument("--lock-file", type=Path, default=DEFAULT_FEATURE_LOCK)
     parser.add_argument("--lock-plan", type=Path, help="Lock a Gate-1 approved 4-tier Test Pyramid Plan JSON and exit")
     parser.add_argument("--plan-lock-file", type=Path, default=DEFAULT_PLAN_LOCK)
+    parser.add_argument("--require-locks", action="store_true", help="Fail closed if Gate-1 lockfiles are missing")
     parser.add_argument("--build-cmd", type=str, default="", help="Project build command")
     parser.add_argument("--test-cmd", type=str, default="", help="Targeted feature BDD/unit test command")
     parser.add_argument("--full-test-cmd", type=str, default="", help="Full repository regression test suite command")
@@ -405,8 +553,8 @@ def main() -> int:
 
     full_test_cmd = args.full_test_cmd or str(cfg.get("full_test_command", "")).strip() or (f'dotnet test "{sln}" --nologo' if sln else "")
 
-    feature_lock = args.lock_file if args.lock_file.is_file() else None
-    plan_lock = args.plan_lock_file if args.plan_lock_file.is_file() else None
+    feature_lock = args.lock_file if (args.lock_file.is_file() or args.require_locks) else None
+    plan_lock = args.plan_lock_file if (args.plan_lock_file.is_file() or args.require_locks) else None
 
     report = run_evaluation(
         repo_root=args.repo_root,
@@ -415,6 +563,8 @@ def main() -> int:
         build_cmd=build_cmd,
         test_cmd=test_cmd,
         full_test_cmd=full_test_cmd,
+        require_locks=args.require_locks,
+        record_metrics=True,
     )
     print(json.dumps(report, indent=2))
     return 0 if report["all_green"] else 1

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import urllib.error
@@ -74,10 +75,13 @@ def resolve_window(state: Dict[str, Any], default_lookback_minutes: int = 30) ->
     return now - timedelta(minutes=default_lookback_minutes), now, False
 
 
-def http_get_json(url: str, timeout: int = 6) -> Any:
+def http_get_json(url: str, timeout: int = 6, bearer_token: str = "") -> Any:
     if not url.startswith(("http://", "https://")):
         raise ValueError(f"Unsupported URL scheme: {url}")
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    headers = {"Accept": "application/json"}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
         return json.loads(resp.read().decode("utf-8"))
 
@@ -95,8 +99,8 @@ def query_prometheus(prometheus_url: str, lookback_seconds: int) -> tuple[Dict[s
         "http_5xx_rate": (
             f"sum(rate(http_server_request_duration_seconds_count{{http_response_status_code=~'5..'}}[{window}])) by (service_name, http_route)"
         ),
-        "container_restarts": (
-            f"increase(kube_pod_container_status_restarts_total[{window}])"
+        "process_restarts": (
+            f"changes(process_start_time_seconds[{window}])"
         ),
         "active_db_connections": "pg_stat_activity_count",
     }
@@ -151,12 +155,13 @@ def query_loki(loki_url: str, start: datetime, end: datetime, limit: int = 200) 
 
 
 def query_grafana_alerts(grafana_url: str) -> tuple[List[Dict[str, Any]], List[str]]:
-    """Checks Grafana firing/active alert instances without requiring external SDKs."""
+    """Checks Grafana firing/active alert instances (supports optional GRAFANA_API_TOKEN)."""
     if not grafana_url:
         return [], []
     url = f"{grafana_url.rstrip('/')}/api/alertmanager/grafana/api/v2/alerts?active=true"
+    token = os.environ.get("GRAFANA_API_TOKEN", "").strip()
     try:
-        data = http_get_json(url, timeout=5)
+        data = http_get_json(url, timeout=5, bearer_token=token)
         if isinstance(data, list):
             return data, []
         return [], []

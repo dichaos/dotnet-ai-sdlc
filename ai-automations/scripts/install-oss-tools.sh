@@ -8,10 +8,24 @@ echo "==========================================================================
 
 if command -v brew >/dev/null 2>&1; then
   echo "[1/2] Installing CLI security & CI tools via Homebrew..."
-  brew install opengrep gitleaks osv-scanner syft grype nuclei act || true
-else
-  echo "[INFO] Homebrew not found. Install binaries via your Linux package manager or Docker images:"
-  echo "       ghcr.io/gitleaks/gitleaks, ghcr.io/google/osv-scanner, anchore/syft, anchore/grype, opengrep"
+  brew install semgrep gitleaks osv-scanner syft grype nuclei act || true
+elif [ "$(uname -s)" = "Linux" ]; then
+  echo "[1/2] Linux detected without Homebrew — checking pinned Docker fallback images..."
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    for img in \
+      "semgrep/semgrep:1.189.0" \
+      "ghcr.io/gitleaks/gitleaks:v8.24.2" \
+      "ghcr.io/google/osv-scanner:v2.0.1" \
+      "anchore/syft:v1.21.0" \
+      "anchore/grype:v0.90.0" \
+      "ghcr.io/zaproxy/zaproxy:2.16.1"; do
+      echo "  -> Pulling $img ..."
+      docker pull "$img" || true
+    done
+    echo "[INFO] Enable use_docker_fallbacks=true in ai-automations/rules/devsecops.config.json (or set AI_SDLC_STRICT_CI=true)."
+  else
+    echo "[WARN] Neither Homebrew nor Docker is available. Install gitleaks, osv-scanner, syft, grype, and semgrep natively."
+  fi
 fi
 
 if command -v dotnet >/dev/null 2>&1; then

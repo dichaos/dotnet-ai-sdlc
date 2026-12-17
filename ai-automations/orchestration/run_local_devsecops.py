@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import shlex
 import shutil
@@ -23,16 +24,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
+from ai_sdlc_common import PINNED_IMAGES, load_devsecops_config as _load_common_config  # noqa: E402
+
 
 def load_devsecops_config(config_path: Path) -> Dict[str, Any]:
-    if config_path.is_file():
-        try:
-            data = json.loads(config_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except json.JSONDecodeError:
-            pass
-    return {}
+    return _load_common_config(config_path=config_path)
 
 
 def _resolve_rule_configs(repo_root: Path, custom_rules: Path, in_docker: bool) -> List[str]:
@@ -58,25 +54,29 @@ def run_semgrep(repo_root: Path, custom_rules: Path, engine: str = "auto") -> Di
     semgrep_bin = shutil.which("semgrep")
     docker_bin = shutil.which("docker")
 
+    # Prefer full OWASP Top 10 + Security Audit parity (semgrep CLI -> pinned Docker -> opengrep)
     selected_engine = engine.lower()
     if selected_engine == "auto":
-        if opengrep_bin:
-            selected_engine = "opengrep"
-        elif semgrep_bin:
+        if semgrep_bin:
             selected_engine = "semgrep-cli"
         elif docker_bin:
             selected_engine = "semgrep-docker"
+        elif opengrep_bin:
+            selected_engine = "opengrep"
         else:
             return {
                 "passed": False,
                 "engine": "none",
                 "finding_count": 0,
                 "findings": [],
-                "stderr": "Neither opengrep, semgrep, nor docker is available on PATH.",
+                "stderr": "Neither semgrep, docker, nor opengrep is available on PATH.",
             }
 
     if selected_engine == "opengrep" and opengrep_bin:
         cmd = [opengrep_bin, "scan"]
+        community_dir = Path(os.environ.get("OPENGREP_RULES_DIR", str(repo_root / "ai-automations" / "rules" / "community")))
+        if community_dir.is_dir():
+            cmd.extend(["--config", str(community_dir)])
         for cfg in _resolve_rule_configs(repo_root, custom_rules, in_docker=False):
             if not cfg.startswith("p/"):
                 cmd.extend(["--config", cfg])
@@ -95,7 +95,7 @@ def run_semgrep(repo_root: Path, custom_rules: Path, engine: str = "auto") -> Di
             "--rm",
             "-v",
             f"{repo_root.resolve()}:/src:ro",
-            "semgrep/semgrep",
+            PINNED_IMAGES["semgrep"],
             "semgrep",
             "scan",
         ]
@@ -150,7 +150,7 @@ def run_sca(
             "--rm",
             "-v",
             f"{repo_root.resolve()}:/src:ro",
-            "aquasec/trivy",
+            PINNED_IMAGES["trivy"],
             "fs",
             "--scanners",
             "vuln",
@@ -288,9 +288,20 @@ def run_zap_api_scan(repo_root: Path, openapi_url: str, reports_dir: Path) -> Di
     zap_conf = repo_root / "deployments" / "security-checks" / "zap" / "zap-baseline.conf"
     if zap_conf.is_file():
         (reports_dir / "zap-baseline.conf").write_text(zap_conf.read_text(encoding="utf-8"), encoding="utf-8")
-        cmd.extend(["zaproxy/zap-stable", "zap-api-scan.py", "-t", openapi_url, "-f", "openapi", "-c", "zap-baseline.conf", "-J", "zap-api-report.json"])
+        cmd.extend([PINNED_IMAGES["zap"], "zap-api-scan.py", "-t", openapi_url, "-f", "openapi", "-c", "zap-baseline.conf", "-J", "zap-api-report.json"])
     else:
-        cmd.extend(["zaproxy/zap-stable", "zap-api-scan.py", "-t", openapi_url, "-f", "openapi", "-J", "zap-api-report.json"])
+        cmd.extend([PINNED_IMAGES["zap"], "zap-api-scan.py", "-t", openapi_url, "-f", "openapi", "-J", "zap-api-report.json"])
+    zap_auth = os.environ.get("ZAP_AUTH_HEADER_VALUE", "").strip()
+    if zap_auth:
+        zap_hdr = os.environ.get("ZAP_AUTH_HEADER_NAME", "Authorization").strip() or "Authorization"
+        cmd.extend(
+            [
+                "-z",
+                f"-config replacer.full_list(0).description=auth -config replacer.full_list(0).enabled=true "
+                f"-config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr={zap_hdr} "
+                f"-config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement={zap_auth}",
+            ]
+        )
 
     res = subprocess.run(cmd, capture_output=True, text=True)
     alerts: List[Dict[str, Any]] = []

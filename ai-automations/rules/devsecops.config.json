@@ -41,6 +41,7 @@
   "dast_mode": "if-running",
   "prometheus_url": "http://localhost:9090",
   "loki_url": "http://localhost:3100",
+  "tempo_url": "http://localhost:3200",
   "grafana_url": "http://localhost:3000",
   "db_engine": "postgres",
   "pg_container": "postgres",
@@ -63,15 +64,18 @@
     "enable_grype": true,
     "enable_stryker_mutation": false,
     "stryker_threshold_break": 80.0,
+    "stryker_since_branch": "",
     "enable_nuclei": false
   },
   "license_policy": {
     "strict": false,
-    "allow_copyleft": false
+    "allow_copyleft": false,
+    "fail_on_unknown": false
   },
   "observability": {
     "always_use_grafana": true,
     "always_use_loki": true,
-    "always_use_prometheus": true
+    "always_use_prometheus": true,
+    "always_use_tempo": true
   }
 }

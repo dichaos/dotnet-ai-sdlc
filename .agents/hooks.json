@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ../ai-automations/hooks/pre_write_ast_gate.py",
+            "command": "python3 ai-automations/hooks/pre_write_ast_gate.py",
             "timeout": 10
           }
         ]

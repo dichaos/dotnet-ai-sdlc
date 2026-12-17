@@ -16,6 +16,10 @@ if (-not $ReportDir) {
 }
 New-Item -ItemType Directory -Path (Join-Path $ReportDir "coverage") -Force | Out-Null
 
+function Write-Utf8NoBom([string]$Path, [string]$Text) {
+    [System.IO.File]::WriteAllText($Path, $Text, [System.Text.UTF8Encoding]::new($false))
+}
+
 $ConfigPath = Join-Path $RepoRoot "ai-automations\rules\devsecops.config.json"
 $Config = @{}
 if (Test-Path $ConfigPath) {
@@ -56,7 +60,7 @@ if ($SlnRel -and (Test-Path (Join-Path $RepoRoot $SlnRel))) {
         --logger "trx;LogFileName=test-results.trx"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "[3/4] Enforcing per-assembly Cobertura coverage gate..."
+    Write-Host "[3/4] Enforcing per-assembly Cobertura line & branch coverage gate..."
     & $PythonExe (Join-Path $ScriptDir "check-coverage.py") `
         --search-dir (Join-Path $ReportDir "coverage") `
         --output (Join-Path $ReportDir "coverage-summary.json") `
@@ -72,9 +76,10 @@ if ($WebEnabled -and $WebRel -and (Test-Path (Join-Path $RepoRoot "$WebRel\packa
     Write-Host "[4/4] Running Frontend Oxlint (--deny-warnings) & tests in $WebRel..."
     Push-Location (Join-Path $RepoRoot $WebRel)
     try {
-        npx oxlint -c (Join-Path $ScriptDir ".oxlintrc.json") --deny-warnings --format json . | Out-File -Encoding utf8 (Join-Path $ReportDir "oxlint-report.json")
+        $oxOut = (& npx oxlint -c (Join-Path $ScriptDir ".oxlintrc.json") --deny-warnings --format json .) -join "`n"
+        Write-Utf8NoBom (Join-Path $ReportDir "oxlint-report.json") $oxOut
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        npm test -- --run --reporter=json --outputFile=(Join-Path $ReportDir "vitest-results.json")
+        npm run test -- --run --reporter=json --outputFile=(Join-Path $ReportDir "vitest-results.json")
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally {
         Pop-Location
@@ -85,12 +90,15 @@ $StrykerScript = Join-Path $ScriptDir "run-stryker.py"
 if (Test-Path $StrykerScript) {
     $StrykerEnabled = $false
     $StrykerMin = 80
+    $StrykerSince = ""
     if ($Config.oss_tools) {
         if ($null -ne $Config.oss_tools.enable_stryker_mutation) { $StrykerEnabled = [bool]$Config.oss_tools.enable_stryker_mutation }
         if ($Config.oss_tools.stryker_threshold_break) { $StrykerMin = $Config.oss_tools.stryker_threshold_break }
+        if ($Config.oss_tools.stryker_since_branch) { $StrykerSince = [string]$Config.oss_tools.stryker_since_branch }
     }
     $sArgs = @("--repo-root", $RepoRoot, "--output-dir", $ReportDir, "--min-score", $StrykerMin)
     if ($StrykerEnabled) { $sArgs += "--enabled" }
+    if ($StrykerSince) { $sArgs += @("--since", $StrykerSince) }
     & $PythonExe $StrykerScript @sArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
@@ -98,7 +106,9 @@ if (Test-Path $StrykerScript) {
 $PyTestsDir = Join-Path $RepoRoot "ai-automations\tests"
 if (Test-Path $PyTestsDir) {
     Write-Host "[INFO] Running AI-Automations Python tests..."
-    & $PythonExe -W error::DeprecationWarning -m unittest discover -s $PyTestsDir -v
+    & $PythonExe (Join-Path $ScriptDir "run-python-tests.py") `
+        --tests-dir $PyTestsDir `
+        --output (Join-Path $ReportDir "unittest-results.json")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 

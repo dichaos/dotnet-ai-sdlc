@@ -1,39 +1,73 @@
-# Local Open-Source Observability Stack (Grafana + Loki + Prometheus + Alloy + Postgres Exporter)
+# Local Open-Source Observability Stack (Grafana + Loki + Prometheus + Tempo + Alloy + Postgres Exporter)
 # Start with: docker compose -f ai-automations/observability/docker-compose.observability.yml up -d
+# Security: Ports bind to 127.0.0.1 by default (override OBSERVABILITY_BIND_HOST only on trusted VPN/LAN).
 services:
   prometheus:
     image: prom/prometheus:v3.2.1
     container_name: local-prometheus
     ports:
-      - "${PROMETHEUS_PORT:-9090}:9090"
+      - "${OBSERVABILITY_BIND_HOST:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+      - "--storage.tsdb.retention.size=2GB"
       - "--web.enable-remote-write-receiver"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      - prometheus_data:/prometheus
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9090/-/ready >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 512m
     restart: unless-stopped
 
   loki:
     image: grafana/loki:3.4.2
     container_name: local-loki
     ports:
-      - "${LOKI_PORT:-3100}:3100"
+      - "${OBSERVABILITY_BIND_HOST:-127.0.0.1}:${LOKI_PORT:-3100}:3100"
     command: -config.file=/etc/loki/local-config.yaml
     volumes:
       - ./loki-config.yaml:/etc/loki/local-config.yaml:ro
       - loki_data:/loki
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3100/ready >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 512m
+    restart: unless-stopped
+
+  tempo:
+    image: grafana/tempo:2.7.2
+    container_name: local-tempo
+    ports:
+      - "${OBSERVABILITY_BIND_HOST:-127.0.0.1}:${TEMPO_PORT:-3200}:3200"
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - ./tempo-config.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo_data:/var/tempo
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3200/ready >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 512m
     restart: unless-stopped
 
   alloy:
     image: grafana/alloy:v1.7.5
     container_name: local-alloy
     ports:
-      - "${ALLOY_UI_PORT:-12345}:12345"
-      - "${OTLP_GRPC_PORT:-4317}:4317"
-      - "${OTLP_HTTP_PORT:-4318}:4318"
+      - "${OBSERVABILITY_BIND_HOST:-127.0.0.1}:${ALLOY_UI_PORT:-12345}:12345"
+      - "${OBSERVABILITY_BIND_HOST:-127.0.0.1}:${OTLP_GRPC_PORT:-4317}:4317"
+      - "${OBSERVABILITY_BIND_HOST:-127.0.0.1}:${OTLP_HTTP_PORT:-4318}:4318"
     volumes:
       - ./config.alloy:/etc/alloy/config.alloy:ro
     command:
@@ -41,15 +75,20 @@ services:
       - --server.http.listen-addr=0.0.0.0:12345
       - /etc/alloy/config.alloy
     depends_on:
-      - prometheus
-      - loki
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_healthy
+      tempo:
+        condition: service_healthy
+    mem_limit: 256m
     restart: unless-stopped
 
   grafana:
     image: grafana/grafana:11.6.0
     container_name: local-grafana
     ports:
-      - "${GRAFANA_PORT:-3000}:3000"
+      - "${OBSERVABILITY_BIND_HOST:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
     environment:
       - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-local-dev-admin}
@@ -58,21 +97,29 @@ services:
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana_data:/var/lib/grafana
     depends_on:
-      - prometheus
-      - loki
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_healthy
+      tempo:
+        condition: service_healthy
+    mem_limit: 512m
     restart: unless-stopped
 
   postgres-exporter:
     image: prometheuscommunity/postgres-exporter:v0.17.1
     container_name: local-pg-exporter
     ports:
-      - "${PG_EXPORTER_PORT:-9187}:9187"
+      - "${OBSERVABILITY_BIND_HOST:-127.0.0.1}:${PG_EXPORTER_PORT:-9187}:9187"
     environment:
       - DATA_SOURCE_NAME=${PG_EXPORTER_DSN:-postgresql://postgres:postgres@host.docker.internal:5432/appdb?sslmode=disable}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    mem_limit: 128m
     restart: unless-stopped
 
 volumes:
+  prometheus_data:
   loki_data:
+  tempo_data:
   grafana_data:

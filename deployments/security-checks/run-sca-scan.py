@@ -3,6 +3,7 @@
 
 Runs `dotnet list <sln> package --vulnerable --include-transitive --format json`
 and optional `npm audit --json` across discovered frontend manifests, emitting `sca-report.json`.
+Fails closed on scanner errors (non-empty `errors` always fails the gate).
 """
 
 from __future__ import annotations
@@ -15,20 +16,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
+ORCH_DIR = Path(__file__).resolve().parents[2] / "ai-automations" / "orchestration"
+if str(ORCH_DIR) not in sys.path:
+    sys.path.insert(0, str(ORCH_DIR))
 
-SKIP_DIRS = {".git", "node_modules", "bin", "obj", ".venv", "venv", "__pycache__", "reports"}
-
-
-def load_config(repo_root: Path) -> Dict[str, Any]:
-    cfg = repo_root / "ai-automations" / "rules" / "devsecops.config.json"
-    if cfg.is_file():
-        try:
-            data = json.loads(cfg.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except json.JSONDecodeError:
-            pass
-    return {}
+from ai_sdlc_common import discover_solution, load_devsecops_config  # noqa: E402
 
 
 def parse_dotnet_vulnerable_json(raw_json: str) -> List[Dict[str, Any]]:
@@ -83,22 +75,11 @@ def run_sca_scan(
     blocking_severities: tuple[str, ...] = ("CRITICAL", "HIGH"),
 ) -> Dict[str, Any]:
     repo_root = repo_root.resolve()
-    cfg = load_config(repo_root)
+    cfg = load_devsecops_config(repo_root=repo_root)
     findings: List[Dict[str, Any]] = []
     errors: List[str] = []
 
-    sln_path: Path | None = None
-    cfg_sln = str(cfg.get("solution_path", "")).strip()
-    if cfg_sln and (repo_root / cfg_sln).is_file():
-        sln_path = repo_root / cfg_sln
-    else:
-        slns = [
-            p for p in sorted(repo_root.rglob("*.sln")) + sorted(repo_root.rglob("*.slnx"))
-            if not any(d in SKIP_DIRS for d in p.parts)
-        ]
-        if slns:
-            sln_path = slns[0]
-
+    sln_path = discover_solution(repo_root, cfg)
     dotnet_bin = shutil.which("dotnet")
     if sln_path and dotnet_bin:
         try:
@@ -109,9 +90,10 @@ def run_sca_scan(
                 text=True,
                 timeout=60,
             )
-            findings.extend(parse_dotnet_vulnerable_json(res.stdout))
-            if res.returncode != 0 and not res.stdout.strip().startswith("{"):
-                errors.append(f"dotnet list package --vulnerable failed: {res.stderr.strip()[:200]}")
+            if res.stdout.strip().startswith("{"):
+                findings.extend(parse_dotnet_vulnerable_json(res.stdout))
+            elif res.returncode != 0:
+                errors.append(f"dotnet list package --vulnerable failed (rc={res.returncode}): {res.stderr.strip()[:240]}")
         except (OSError, subprocess.SubprocessError) as exc:
             errors.append(f"dotnet SCA error: {exc}")
 
@@ -127,13 +109,17 @@ def run_sca_scan(
                 text=True,
                 timeout=45,
             )
-            findings.extend(parse_npm_audit_json(res.stdout))
+            if res.stdout.strip().startswith("{"):
+                findings.extend(parse_npm_audit_json(res.stdout))
+            elif res.returncode != 0:
+                errors.append(f"npm audit failed (rc={res.returncode}): {res.stderr.strip()[:240]}")
         except (OSError, subprocess.SubprocessError) as exc:
             errors.append(f"npm audit error: {exc}")
 
     blocking = [f for f in findings if f.get("severity", "").upper() in blocking_severities]
+    # Fail closed on BOTH blocking CVEs and scanner execution errors
     report: Dict[str, Any] = {
-        "passed": len(blocking) == 0,
+        "passed": len(blocking) == 0 and len(errors) == 0,
         "blocking_severities": list(blocking_severities),
         "total_vulnerabilities": len(findings),
         "blocking_count": len(blocking),

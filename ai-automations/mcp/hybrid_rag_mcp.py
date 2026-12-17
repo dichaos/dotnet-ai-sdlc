@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -85,6 +86,8 @@ class HybridRagEngine:
         self.docs_dir = self.repo_root / "docs"
         self.chunks: List[KnowledgeChunk] = []
         self.conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self._lock = threading.RLock()
+        self.cache_path = self.repo_root / ".agents" / ".cache" / "rag-chunks.json"
         self.vectorizer: Optional[Any] = None
         self.tfidf_matrix: Optional[Any] = None
         self._file_fingerprint: Dict[str, float] = {}
@@ -101,8 +104,8 @@ class HybridRagEngine:
                 seen.add(resolved)
                 files.append((path, cat))
 
-        # 1. Root workspace contracts & documentation
-        for root_doc in ("GEMINI.md", "AGENTS.md", "README.md", "ai-automations/README.md"):
+        # 1. Root workspace overview (skip GEMINI.md/AGENTS.md because they are already always-on in system context)
+        for root_doc in ("README.md", "ai-automations/README.md"):
             add_file(self.repo_root / root_doc, "architecture-doc")
 
         # 2. docs/**/*.md (PRD specifications, docs/decisions/ Living Memory, ADRs & architecture docs)
@@ -167,12 +170,13 @@ class HybridRagEngine:
 
     def refresh_if_changed(self) -> bool:
         """Automatically rebuilds the in-memory index if any tracked file was added, edited, or deleted."""
-        files = self._discover_indexable_files()
-        current_fp = self._compute_fingerprint(files)
-        if current_fp != self._file_fingerprint:
-            self.rebuild_index(files=files, fingerprint=current_fp)
-            return True
-        return False
+        with self._lock:
+            files = self._discover_indexable_files()
+            current_fp = self._compute_fingerprint(files)
+            if current_fp != self._file_fingerprint:
+                self.rebuild_index(files=files, fingerprint=current_fp)
+                return True
+            return False
 
     def _build_index(self) -> None:
         """Backwards-compatible alias for rebuild_index()."""
@@ -184,6 +188,32 @@ class HybridRagEngine:
         fingerprint: Optional[Dict[str, float]] = None,
     ) -> None:
         """Rebuilds SQLite FTS5 and TF-IDF indices in RAM."""
+        with self._lock:
+            self._rebuild_index_locked(files=files, fingerprint=fingerprint)
+
+    def _load_disk_cache(self) -> Dict[str, Dict[str, Any]]:
+        if not self.cache_path.is_file():
+            return {}
+        try:
+            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save_disk_cache(self, cache_entries: Dict[str, Dict[str, Any]]) -> None:
+        if os.environ.get("AI_SDLC_DISABLE_RAG_CACHE", "").strip().lower() in ("1", "true", "yes"):
+            return
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self.cache_path.write_text(json.dumps(cache_entries), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _rebuild_index_locked(
+        self,
+        files: Optional[List[Tuple[Path, str]]] = None,
+        fingerprint: Optional[Dict[str, float]] = None,
+    ) -> None:
         if files is None:
             files = self._discover_indexable_files()
         if fingerprint is None:
@@ -191,6 +221,9 @@ class HybridRagEngine:
 
         self._file_fingerprint = fingerprint
         self.chunks.clear()
+
+        disk_cache = self._load_disk_cache()
+        new_cache: Dict[str, Dict[str, Any]] = {}
 
         cur = self.conn.cursor()
         cur.execute("DROP TABLE IF EXISTS fts_chunks;")
@@ -200,18 +233,63 @@ class HybridRagEngine:
         )
 
         for path, category in files:
+            if category == "rag-linked-md":
+                continue
+            rel = path.relative_to(self.repo_root).as_posix()
+            mtime = fingerprint.get(rel, 0.0)
+            cached = disk_cache.get(rel)
+            if (
+                category != "rag-index"
+                and isinstance(cached, dict)
+                and cached.get("mtime") == mtime
+                and cached.get("category") == category
+                and isinstance(cached.get("chunks"), list)
+            ):
+                for item in cached["chunks"]:
+                    self.chunks.append(
+                        KnowledgeChunk(
+                            chunk_id=item["chunk_id"],
+                            title=item["title"],
+                            category=item["category"],
+                            rel_path=item["rel_path"],
+                            content=item["content"],
+                            metadata=item.get("metadata") or {},
+                        )
+                    )
+                new_cache[rel] = cached
+                continue
+
+            before_count = len(self.chunks)
             if category == "code-symbol":
                 self._index_code_symbol(path)
             elif category == "rag-index":
                 self._index_rag_json(path)
-            elif category == "rag-linked-md":
-                continue
             elif category == "test-spec":
                 self._index_plain_file(path, category="test-spec", max_len=4000)
             elif category == "test-suite":
                 self._index_test_suite_file(path)
             else:
                 self._index_markdown_file(path, category=category)
+
+            if category != "rag-index":
+                added = self.chunks[before_count:]
+                new_cache[rel] = {
+                    "mtime": mtime,
+                    "category": category,
+                    "chunks": [
+                        {
+                            "chunk_id": c.chunk_id,
+                            "title": c.title,
+                            "category": c.category,
+                            "rel_path": c.rel_path,
+                            "content": c.content,
+                            "metadata": c.metadata,
+                        }
+                        for c in added
+                    ],
+                }
+
+        self._save_disk_cache(new_cache)
 
         for chunk in self.chunks:
             cur.execute(
@@ -397,8 +475,24 @@ class HybridRagEngine:
 
         self._index_plain_file(path, category="code-symbol", max_len=2500)
 
-    def search_hybrid(self, query: str, category: str = "all", top_k: int = 5) -> List[Dict[str, Any]]:
+    def search_hybrid(
+        self,
+        query: str,
+        category: str = "all",
+        top_k: int = 5,
+        min_score: float = 0.005,
+    ) -> List[Dict[str, Any]]:
         """Executes Reciprocal Rank Fusion (RRF) over SQLite FTS5 BM25 + TF-IDF Cosine Similarity + Living Memory boosts."""
+        with self._lock:
+            return self._search_hybrid_locked(query=query, category=category, top_k=top_k, min_score=min_score)
+
+    def _search_hybrid_locked(
+        self,
+        query: str,
+        category: str = "all",
+        top_k: int = 5,
+        min_score: float = 0.005,
+    ) -> List[Dict[str, Any]]:
         self.refresh_if_changed()
         if not self.chunks:
             return []
@@ -462,6 +556,8 @@ class HybridRagEngine:
 
         results: List[Dict[str, Any]] = []
         for idx in sorted(rrf_scores.keys(), key=lambda i: rrf_scores[i], reverse=True):
+            if rrf_scores[idx] < min_score:
+                continue
             chunk = self.chunks[idx]
             if category != "all" and chunk.category != category:
                 continue
@@ -479,6 +575,22 @@ class HybridRagEngine:
                 break
 
         return results
+
+    def get_chunk_by_id(self, chunk_id: str) -> Optional[Dict[str, Any]]:
+        """Hydrates a single chunk in full by exact chunk_id (Stage 2 of progressive disclosure)."""
+        with self._lock:
+            self.refresh_if_changed()
+            for chunk in self.chunks:
+                if chunk.chunk_id == chunk_id:
+                    return {
+                        "id": chunk.chunk_id,
+                        "title": chunk.title,
+                        "category": chunk.category,
+                        "path": chunk.rel_path,
+                        "metadata": chunk.metadata,
+                        "content": chunk.content,
+                    }
+            return None
 
     def search(self, query: str, category: str = "all", top_k: int = 5) -> List[Dict[str, Any]]:
         """Backwards-compatible alias for search_hybrid()."""
@@ -528,22 +640,128 @@ class HybridRagEngine:
 ENGINE = HybridRagEngine(REPO_ROOT)
 
 
-@mcp.tool()
-def search_hybrid_rag(query: str, category: str = "all", top_k: int = 5) -> str:
-    """Searches PRD specifications, Living Memory (#ai-pin/#ai-ignore), RAG memory, architecture docs, BDD .feature specs, test suites, and C#/TypeScript AST symbols.
+def _format_progressive_hits(hits: List[Dict[str, Any]], mode: str = "summary", max_chars: int = 3200) -> List[Dict[str, Any]]:
+    """Applies progressive disclosure & strict character/token budget to MCP search outputs."""
+    out: List[Dict[str, Any]] = []
+    used = 0
+    is_summary = mode.strip().lower() != "full"
+    per_hit_cap = 280 if is_summary else 1800
+    for hit in hits:
+        body = str(hit.get("content", "")).strip()
+        if is_summary:
+            snippet = " ".join(body.split())[:per_hit_cap]
+            if len(body) > per_hit_cap:
+                snippet += "... [call get_chunk(id) for full text]"
+            entry = {
+                "id": hit["id"],
+                "title": hit["title"],
+                "category": hit["category"],
+                "path": hit["path"],
+                "rrf_score": hit["rrf_score"],
+                "snippet": snippet,
+            }
+            cost = len(snippet) + len(hit["title"]) + len(hit["path"]) + 60
+        else:
+            trimmed = body[:per_hit_cap]
+            entry = {**hit, "content": trimmed}
+            cost = len(trimmed) + 80
+        if out and used + cost > max_chars:
+            break
+        out.append(entry)
+        used += cost
+    return out
 
-    Args:
-        query: Search query, PRD requirement, error log line, test scenario, or code symbol.
-        category: Filter by 'all', 'prd-specification', 'decision-memory', 'rag-memory', 'architecture-doc', 'code-symbol', 'test-spec', or 'test-suite'.
-        top_k: Maximum number of results to return (1 to 15).
+
+@mcp.tool()
+def search_hybrid_rag(
+    query: str,
+    category: str = "all",
+    top_k: int = 5,
+    mode: str = "summary",
+    max_chars: int = 3200,
+    min_score: float = 0.005,
+) -> str:
+    """Two-stage progressive Hybrid RAG search across PRD, Living Memory (#ai-pin/#ai-ignore), ADRs, BDD specs, and C#/TS AST symbols.
+
+    Defaults to `mode="summary"` (~80% fewer tokens); call `get_chunk(chunk_id)` to expand specific hits.
     """
-    hits = ENGINE.search_hybrid(query=query, category=category, top_k=top_k)
+    hits = ENGINE.search_hybrid(query=query, category=category, top_k=top_k, min_score=min_score)
+    compact = _format_progressive_hits(hits, mode=mode, max_chars=max(400, min(max_chars, 16000)))
     return json.dumps(
         {
             "query": query,
             "category": category,
+            "mode": mode,
             "total_indexed_chunks": len(ENGINE.chunks),
-            "results": hits,
+            "returned": len(compact),
+            "results": compact,
+        },
+        indent=2,
+    )
+
+
+@mcp.tool()
+def get_chunk(chunk_id: str) -> str:
+    """Hydrates the full text of a single chunk_id returned by `search_hybrid_rag`."""
+    chunk = ENGINE.get_chunk_by_id(chunk_id)
+    if chunk is None:
+        return json.dumps({"error": f"Chunk '{chunk_id}' not found."}, indent=2)
+    return json.dumps(chunk, indent=2)
+
+
+@mcp.tool()
+def get_feature_context_bundle(
+    ticket_summary: str,
+    pattern_types: Optional[List[str]] = None,
+    max_chars: int = 8000,
+) -> str:
+    """Single-call composite context bundle (PRD + #ai-pin Living Memory + Code Symbols + Test Specs + Compact Exemplars).
+
+    Replaces 6-10 sequential RAG/exemplar tool round-trips with 1 token-budgeted call.
+    """
+    budget = max(1600, min(max_chars, 20000))
+    prd_hits = _format_progressive_hits(
+        ENGINE.search_hybrid(ticket_summary, category="prd-specification", top_k=3),
+        mode="summary",
+        max_chars=int(budget * 0.25),
+    )
+    pin_hits = _format_progressive_hits(
+        ENGINE.search_hybrid(ticket_summary, category="decision-memory", top_k=4)
+        + ENGINE.search_hybrid(ticket_summary, category="rag-memory", top_k=3),
+        mode="summary",
+        max_chars=int(budget * 0.25),
+    )
+    symbol_hits = _format_progressive_hits(
+        ENGINE.search_hybrid(ticket_summary, category="code-symbol", top_k=5),
+        mode="summary",
+        max_chars=int(budget * 0.25),
+    )
+    test_hits = _format_progressive_hits(
+        ENGINE.search_hybrid(ticket_summary, category="test-spec", top_k=2)
+        + ENGINE.search_hybrid(ticket_summary, category="test-suite", top_k=2),
+        mode="summary",
+        max_chars=int(budget * 0.15),
+    )
+
+    exemplars: List[Dict[str, Any]] = []
+    for ptype in (pattern_types or [])[:4]:
+        try:
+            raw_ex = json.loads(get_canonical_exemplar(ptype))
+            if "error" not in raw_ex:
+                raw_ex["source_preview"] = str(raw_ex.get("source_preview", ""))[:600]
+                exemplars.append(raw_ex)
+        except json.JSONDecodeError:
+            pass
+
+    return json.dumps(
+        {
+            "ticket_summary": ticket_summary[:240],
+            "budget_chars": budget,
+            "prd_hits": prd_hits,
+            "ai_pins_and_rag": pin_hits,
+            "code_symbols": symbol_hits,
+            "test_specs_and_suites": test_hits,
+            "exemplars": exemplars,
         },
         indent=2,
     )

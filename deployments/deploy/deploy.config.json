@@ -1,6 +1,9 @@
 {
   "project_name": "DotNetApp",
   "deploy_target": "local",
+  "deploy_provider": "docker-compose-local",
+  "deploy_command": "",
+  "post_deploy_health_url": "",
   "target_host": "localhost",
   "ssh_port": 22,
   "ssh_user": "",
@@ -18,5 +21,7 @@
   "pg_db": "appdb",
   "prometheus_url": "http://localhost:9090",
   "loki_url": "http://localhost:3100",
-  "grafana_url": "http://localhost:3000"
+  "grafana_url": "http://localhost:3000",
+  "tempo_url": "http://localhost:3200",
+  "environments": {}
 }

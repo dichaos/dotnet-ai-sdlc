@@ -136,6 +136,70 @@ class TestAstGuardrailsAndHook(unittest.TestCase):
         decision = json.loads(proc.stdout)["decision"]
         self.assertEqual(decision, "allow")
 
+    def test_pre_write_hook_blocks_edit_file_multi_edits_array(self) -> None:
+        hook_script = SRC_HOOKS / "pre_write_ast_gate.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            cs_file = Path(tmp) / "src" / "Demo" / "Service.cs"
+            cs_file.parent.mkdir(parents=True)
+            cs_file.write_text("namespace Demo;\npublic class Service {}\n", encoding="utf-8")
+            payload = {
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": str(cs_file),
+                        "Edits": [
+                            {
+                                "Target": "public class Service {}",
+                                "Replacement": "public class Service {}\npublic class SneakyExtraType {}",
+                            }
+                        ],
+                    },
+                }
+            }
+            proc = subprocess.run(
+                [sys.executable, str(hook_script)],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["decision"], "deny")
+            self.assertIn("SA1402", res["reason"])
+
+    def test_domain_dict_layer_boundaries_and_ireaddbcontext_controller(self) -> None:
+        # Dict-style layer_boundaries in kit's devsecops.config.json must block Npgsql & Dapper in Domain
+        dapper_code = "using Dapper;\nnamespace Demo.Domain;\npublic class Pricing {}\n"
+        res_dapper = audit_source_guardrails("src/Demo.Domain/Pricing.cs", dapper_code, repo_root=KIT_ROOT)
+        self.assertFalse(res_dapper["passed"])
+        self.assertTrue(any("Dapper" in v for v in res_dapper["violations"]))
+
+        # Interface IReadDbContext in Controller must NOT false-positive
+        iface_ctrl = (
+            "namespace Demo.Api.Controllers;\n"
+            "public class ReportsController\n"
+            "{\n"
+            "    // Never inject AppDbContext directly\n"
+            "    private readonly IReadDbContext _readDb;\n"
+            "    public ReportsController(IReadDbContext readDb) => _readDb = readDb;\n"
+            "}\n"
+        )
+        res_ok = audit_source_guardrails("src/Demo.Api/Controllers/ReportsController.cs", iface_ctrl, repo_root=KIT_ROOT)
+        self.assertTrue(res_ok["passed"], res_ok)
+
+    def test_missing_tree_sitter_fails_closed(self) -> None:
+        import ast_parser as ap
+
+        orig = ap.HAS_TREE_SITTER
+        try:
+            ap.HAS_TREE_SITTER = False
+            res = ap.audit_source_guardrails("src/Demo/Any.cs", "public class A {}\n")
+            self.assertFalse(res["passed"])
+            self.assertTrue(any("AST Engine Unavailable" in v for v in res["violations"]))
+        finally:
+            ap.HAS_TREE_SITTER = orig
+
 
 class TestHybridRagAndTelemetry(unittest.TestCase):
     def test_hybrid_rag_search_record_and_superseded_filter(self) -> None:
@@ -265,12 +329,35 @@ class TestInstallerAndFeatureLock(unittest.TestCase):
             ):
                 self.assertTrue((target / rel).is_file(), f"Missing installed file: {rel}")
 
-            # Verify existing MCP server preserved alongside new codebase-rag
+            # Verify existing MCP server preserved alongside project-namespaced codebase-rag-<slug>
             mcp_data = json.loads((gemini_dir / "mcp_config.json").read_text(encoding="utf-8"))
             self.assertIn("existing-server", mcp_data["mcpServers"])
-            self.assertIn("codebase-rag", mcp_data["mcpServers"])
+            self.assertIn("codebase-rag-mydotnetservice", mcp_data["mcpServers"])
+            self.assertTrue((target / ".agents" / ".ai-sdlc-manifest.json").is_file())
 
-            # Verify 3 SRE sidecars installed
+            # Installing a second project must NOT overwrite Project 1's MCP server
+            target2 = base / "SecondDotNetApp"
+            target2.mkdir(parents=True)
+            res2 = install_kit(target=target2, gemini_config_dir=gemini_dir, auto_discover=False)
+            self.assertEqual(res2["mcp_server_name"], "codebase-rag-seconddotnetapp")
+            mcp_data2 = json.loads((gemini_dir / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertIn("codebase-rag-mydotnetservice", mcp_data2["mcpServers"])
+            self.assertIn("codebase-rag-seconddotnetapp", mcp_data2["mcpServers"])
+
+            # --upgrade preserves user-owned deploy.config.json while refreshing framework files
+            dep_cfg_path = target / "deployments" / "deploy" / "deploy.config.json"
+            dep_cfg_path.write_text(json.dumps({"deploy_target": "remote", "target_host": "10.0.0.99"}), encoding="utf-8")
+            up_res = install_kit(target=target, upgrade=True, gemini_config_dir=gemini_dir)
+            self.assertEqual(up_res["status"], "upgraded")
+            preserved = json.loads(dep_cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(preserved["target_host"], "10.0.0.99")
+
+            # Verify hooks.json has valid root-relative script path (no legacy ../)
+            hooks_txt = (target / ".agents" / "hooks.json").read_text(encoding="utf-8")
+            self.assertNotIn("../ai-automations/", hooks_txt)
+            self.assertIn("ai-automations/hooks/pre_write_ast_gate.py", hooks_txt)
+
+            # Verify 3 project-scoped SRE sidecars installed
             self.assertEqual(len(res["sre_sidecars"]), 3)
             for s in res["sre_sidecars"]:
                 self.assertTrue(Path(s).is_file())

@@ -1,5 +1,5 @@
 // Grafana Alloy configuration: receives OpenTelemetry (OTLP gRPC/HTTP) from .NET services
-// and forwards metrics to Prometheus and structured logs to Grafana Loki.
+// and forwards metrics to Prometheus, structured logs to Grafana Loki, and traces to Grafana Tempo.
 otelcol.receiver.otlp "default" {
   grpc {
     endpoint = "0.0.0.0:4317"
@@ -11,6 +11,7 @@ otelcol.receiver.otlp "default" {
   output {
     metrics = [otelcol.processor.batch.default.input]
     logs    = [otelcol.processor.batch.default.input]
+    traces  = [otelcol.processor.batch.default.input]
   }
 }
 
@@ -18,6 +19,7 @@ otelcol.processor.batch "default" {
   output {
     metrics = [otelcol.exporter.prometheus.default.input]
     logs    = [otelcol.exporter.loki.default.input]
+    traces  = [otelcol.exporter.otlp.tempo.input]
   }
 }
 
@@ -38,5 +40,14 @@ otelcol.exporter.loki "default" {
 loki.write "local" {
   endpoint {
     url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+    tls {
+      insecure = true
+    }
   }
 }

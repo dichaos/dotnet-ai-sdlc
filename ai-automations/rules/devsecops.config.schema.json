@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dotnet-ai-sdlc devsecops.config.json schema",
+  "type": "object",
+  "properties": {
+    "project_name": { "type": "string" },
+    "solution_path": { "type": "string" },
+    "bdd_project_path": { "type": "string" },
+    "architecture_project_path": { "type": "string" },
+    "frontend_path": { "type": "string" },
+    "frontend_enabled": { "type": "boolean" },
+    "build_command": { "type": "string" },
+    "feature_test_command": { "type": "string" },
+    "full_test_command": { "type": "string" },
+    "coverage_threshold": { "type": "number", "minimum": 0, "maximum": 100 },
+    "coverage_threshold_min": { "type": "number", "minimum": 0, "maximum": 100 },
+    "coverage_branch_min": { "type": "number", "minimum": 0, "maximum": 100 },
+    "coverage_exclude": { "type": "array", "items": { "type": "string" } },
+    "banned_csharp_imports": { "type": "array", "items": { "type": "string" } },
+    "banned_typescript_imports": { "type": "array", "items": { "type": "string" } },
+    "layer_boundaries": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "domain_markers": { "type": "array", "items": { "type": "string" } },
+            "forbidden_domain_imports": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["source_path_contains", "forbidden_imports"],
+            "properties": {
+              "source_path_contains": { "type": "array", "items": { "type": "string" } },
+              "forbidden_imports": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      ]
+    },
+    "tailwind_v4_no_legacy_config": { "type": "boolean" },
+    "health_url": { "type": "string" },
+    "readiness_url": { "type": "string" },
+    "openapi_url": { "type": "string" },
+    "dast_mode": { "type": "string", "enum": ["if-running", "required", "disabled"] },
+    "prometheus_url": { "type": "string" },
+    "loki_url": { "type": "string" },
+    "grafana_url": { "type": "string" },
+    "tempo_url": { "type": "string" },
+    "db_engine": { "type": "string" },
+    "pg_container": { "type": "string" },
+    "pg_user": { "type": "string" },
+    "pg_db": { "type": "string" },
+    "stage0_runner": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["auto", "local-rag", "command", "disabled"] },
+        "command": { "type": "string" },
+        "require_external_cli": { "type": "boolean" }
+      }
+    },
+    "sca_severity": { "type": "string" },
+    "sca_command": { "type": "string" },
+    "sast_engine": { "type": "string", "enum": ["auto", "opengrep", "semgrep-cli", "semgrep-docker"] },
+    "oss_tools": {
+      "type": "object",
+      "properties": {
+        "use_docker_fallbacks": { "type": "boolean" },
+        "strict_ci": { "type": "boolean" },
+        "enable_gitleaks": { "type": "boolean" },
+        "enable_devskim": { "type": "boolean" },
+        "enable_osv_scanner": { "type": "boolean" },
+        "enable_syft_sbom": { "type": "boolean" },
+        "enable_grype": { "type": "boolean" },
+        "enable_stryker_mutation": { "type": "boolean" },
+        "stryker_since_branch": { "type": "string" },
+        "stryker_threshold_break": { "type": "number", "minimum": 0, "maximum": 100 },
+        "enable_nuclei": { "type": "boolean" }
+      }
+    },
+    "license_policy": {
+      "type": "object",
+      "properties": {
+        "strict": { "type": "boolean" },
+        "allow_copyleft": { "type": "boolean" },
+        "fail_on_unknown": { "type": "boolean" }
+      }
+    },
+    "observability": {
+      "type": "object",
+      "properties": {
+        "always_use_grafana": { "type": "boolean" },
+        "always_use_loki": { "type": "boolean" },
+        "always_use_prometheus": { "type": "boolean" },
+        "enable_tempo_tracing": { "type": "boolean" }
+      }
+    }
+  }
+}

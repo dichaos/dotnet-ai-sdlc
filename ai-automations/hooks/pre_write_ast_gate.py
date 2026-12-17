@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Antigravity PreToolUse Lifecycle Hook: Physical Tree-Sitter AST Gatekeeper.
+"""Cross-Tool PreToolUse Lifecycle Hook: Physical Tree-Sitter AST Gatekeeper.
 
-Registered in `.agents/hooks.json` to intercept `write_file` and `edit_file` BEFORE
-any C#, TypeScript/TSX, or banned config file touches disk.
+Intercepts `write_file` / `edit_file` (Antigravity) AND `Write` / `Edit` / `MultiEdit` (Claude Code)
+BEFORE any C#, TypeScript/TSX, or banned config file touches disk.
 
-Contract (Antigravity PreToolUse):
-- Reads camelCase JSON payload from stdin containing `toolCall.name` and `toolCall.args`.
-- Outputs JSON on stdout:
-    {"decision": "allow"}
-  or
-    {"decision": "deny", "reason": "<exact AST violation diagnostic>"}
+Supported stdin JSON contracts:
+  1. Antigravity PreToolUse: {"toolCall": {"name": "write_file"|"edit_file", "args": {...}}}
+  2. Claude Code PreToolUse: {"tool_name": "Write"|"Edit"|"MultiEdit", "tool_input": {...}}
+
+Outputs JSON on stdout:
+  {"decision": "allow"}  or  {"decision": "deny", "reason": "<exact AST violation diagnostic>"}
+
+Logs lightweight denial rule telemetry to `.agents/.metrics/ast-hook-denials.jsonl` for AI eval tuning.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 MCP_DIR = Path(__file__).resolve().parents[1] / "mcp"
@@ -29,12 +33,79 @@ AUDITED_SOURCE_SUFFIXES = (".cs", ".ts", ".tsx")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def evaluate_hook_payload(payload: dict) -> dict:
-    tool_call = payload.get("toolCall", {})
-    tool_name = tool_call.get("name", "")
-    args = tool_call.get("args", {})
+def _normalize_payload(payload: dict) -> tuple[str, dict]:
+    """Accepts both Antigravity (`toolCall.name`/`args`) and Claude Code (`tool_name`/`tool_input`) payloads."""
+    if "toolCall" in payload and isinstance(payload["toolCall"], dict):
+        tc = payload["toolCall"]
+        return str(tc.get("name", "")), dict(tc.get("args") or {})
+    if "tool_name" in payload:
+        name = str(payload.get("tool_name", ""))
+        inp = dict(payload.get("tool_input") or {})
+        mapped = {
+            "Write": "write_file",
+            "Edit": "edit_file",
+            "MultiEdit": "edit_file",
+        }.get(name, name)
+        return mapped, inp
+    return "", {}
 
-    file_path = str(args.get("Path") or args.get("path") or "")
+
+def _apply_edit_args(existing: str, args: dict) -> tuple[bool, str]:
+    """Applies Antigravity Edits[] / Target+Replacement OR Claude Code edits[] / old_string+new_string."""
+    edits = args.get("Edits") or args.get("edits")
+    if isinstance(edits, list) and edits:
+        candidate = existing
+        applied = False
+        for item in edits:
+            if not isinstance(item, dict):
+                continue
+            tgt = str(item.get("Target") or item.get("target") or item.get("old_string") or "")
+            if "Replacement" in item:
+                rep = str(item["Replacement"])
+            elif "replacement" in item:
+                rep = str(item["replacement"])
+            else:
+                rep = str(item.get("new_string", ""))
+            if tgt:
+                candidate = candidate.replace(tgt, rep)
+                applied = True
+        return applied, candidate
+
+    target = str(args.get("Target") or args.get("target") or args.get("old_string") or "")
+    if "Replacement" in args:
+        replacement = str(args["Replacement"])
+    elif "replacement" in args:
+        replacement = str(args["replacement"])
+    else:
+        replacement = str(args.get("new_string", ""))
+    if not target:
+        return False, existing
+    return True, existing.replace(target, replacement)
+
+
+def _record_denial_metric(file_path: str, violations: list[str]) -> None:
+    if os.environ.get("AI_SDLC_DISABLE_METRICS", "").strip().lower() in ("1", "true", "yes"):
+        return
+    try:
+        metrics_dir = REPO_ROOT / ".agents" / ".metrics"
+        metrics_dir.mkdir(parents=True, exist_ok=True)
+        rules = [v.split(":", 1)[0].strip() for v in violations]
+        rec = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "file": file_path,
+            "rules": rules,
+            "count": len(violations),
+        }
+        with (metrics_dir / "ast-hook-denials.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+
+
+def evaluate_hook_payload(payload: dict) -> dict:
+    tool_name, args = _normalize_payload(payload)
+
+    file_path = str(args.get("Path") or args.get("path") or args.get("file_path") or "")
     norm_lower = file_path.replace("\\", "/").lower()
 
     is_source = norm_lower.endswith(AUDITED_SOURCE_SUFFIXES)
@@ -50,13 +121,13 @@ def evaluate_hook_payload(payload: dict) -> dict:
         else:
             candidate_code = content
     elif tool_name == "edit_file":
-        target = str(args.get("Target") or "")
-        replacement = str(args.get("Replacement") or "")
         p = Path(file_path)
-        if not p.is_file() or not target:
+        if not p.is_file():
             return {"decision": "allow"}
         existing = p.read_text(encoding="utf-8", errors="replace")
-        candidate_code = existing.replace(target, replacement)
+        applied, candidate_code = _apply_edit_args(existing, args)
+        if not applied:
+            return {"decision": "allow"}
     else:
         return {"decision": "allow"}
 
@@ -64,6 +135,7 @@ def evaluate_hook_payload(payload: dict) -> dict:
     if report["passed"]:
         return {"decision": "allow"}
 
+    _record_denial_metric(file_path, report["violations"])
     reason = "AST Pre-Write Hook Blocked Save:\n- " + "\n- ".join(report["violations"])
     return {"decision": "deny", "reason": reason}
 
@@ -74,12 +146,21 @@ def main() -> int:
         print(json.dumps({"decision": "allow"}))
         return 0
 
+    fail_open = os.environ.get("AI_SDLC_HOOK_FAIL_OPEN", "").strip().lower() in ("1", "true", "yes")
     try:
         payload = json.loads(raw)
         result = evaluate_hook_payload(payload)
     except Exception as exc:
-        # Fail-open on malformed hook input so the IDE never wedges, while surfacing diagnostics
-        result = {"decision": "allow", "reason": f"AST hook skipped due to parser input error: {exc}"}
+        if fail_open:
+            result = {"decision": "allow", "reason": f"AST hook fail-open due to error: {exc}"}
+        else:
+            result = {
+                "decision": "deny",
+                "reason": (
+                    f"AST Pre-Write Hook failed closed due to runtime error: {exc}. "
+                    "Ensure requirements.txt (tree-sitter) is installed in the hook Python environment."
+                ),
+            }
 
     print(json.dumps(result))
     return 0

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stage 1: Static Analysis, Automated Test Pyramid, Code Coverage (>=90%) & Zero Warnings
+# Stage 1: Static Analysis, Automated Test Pyramid, Code Coverage (Line + Branch) & Zero Warnings
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 REPORT_DIR="${1:-$REPO_ROOT/deployments/reports/$(date +%Y-%m-%d)}"
@@ -14,10 +14,12 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 SLN_REL=""
 WEB_REL=""
 WEB_ENABLED="true"
+DIFF_COVER_MIN="90"
 if [ -f "$CONFIG_FILE" ] && command -v "$PYTHON_BIN" >/dev/null 2>&1; then
-  SLN_REL="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("solution_path",""))' "$CONFIG_FILE" 2>/dev/null || true)"
-  WEB_REL="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("frontend_path",""))' "$CONFIG_FILE" 2>/dev/null || true)"
-  WEB_ENABLED="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(str(d.get("frontend_enabled", True)).lower())' "$CONFIG_FILE" 2>/dev/null || true)"
+  SLN_REL="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8-sig")); print(d.get("solution_path",""))' "$CONFIG_FILE" 2>/dev/null || true)"
+  WEB_REL="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8-sig")); print(d.get("frontend_path",""))' "$CONFIG_FILE" 2>/dev/null || true)"
+  WEB_ENABLED="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8-sig")); print(str(d.get("frontend_enabled", True)).lower())' "$CONFIG_FILE" 2>/dev/null || true)"
+  DIFF_COVER_MIN="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8-sig")); print(int(d.get("coverage_threshold_min", d.get("coverage_threshold", 90))))' "$CONFIG_FILE" 2>/dev/null || echo "90")"
 fi
 
 if [ -z "$SLN_REL" ]; then
@@ -59,16 +61,26 @@ if [ -n "$SLN_REL" ] && [ -f "$REPO_ROOT/$SLN_REL" ]; then
     --results-directory "$REPORT_DIR/coverage" \
     --logger "trx;LogFileName=test-results.trx"
 
-  echo "[3/4] Enforcing per-assembly Cobertura coverage gate..."
+  echo "[3/4] Enforcing per-assembly Cobertura line & branch coverage gate..."
   "$PYTHON_BIN" "$SCRIPT_DIR/check-coverage.py" \
     --search-dir "$REPORT_DIR/coverage" \
     --output "$REPORT_DIR/coverage-summary.json" \
     --config "$CONFIG_FILE"
+
+  # Differential line coverage on feature branches / PRs when diff-cover and base ref exist
+  FIRST_COV="$(find "$REPORT_DIR/coverage" -name "coverage.cobertura.xml" | head -n 1 || true)"
+  if [ -n "$FIRST_COV" ] && [ -d "$REPO_ROOT/.git" ] && "$PYTHON_BIN" -c "import diff_cover" >/dev/null 2>&1; then
+    BASE_REF="${DIFF_COVER_BASE_BRANCH:-origin/main}"
+    if git -C "$REPO_ROOT" rev-parse --verify "$BASE_REF" >/dev/null 2>&1; then
+      echo "[3b/4] Checking differential coverage against $BASE_REF (min ${DIFF_COVER_MIN}%)..."
+      "$PYTHON_BIN" -m diff_cover.diff_cover_tool "$FIRST_COV" --compare-branch="$BASE_REF" --fail-under="$DIFF_COVER_MIN"
+    fi
+  fi
 else
   echo "[WARN] No .sln/.slnx found — skipping .NET static analysis."
 fi
 
-# Optional Frontend SPA Oxlint + Vitest
+# Optional Frontend SPA Oxlint + Vitest (no watch-mode fallback!)
 if [ "$WEB_ENABLED" = "true" ] && [ -n "$WEB_REL" ] && [ -f "$REPO_ROOT/$WEB_REL/package.json" ]; then
   echo "[4/4] Running Frontend Oxlint (--deny-warnings) & Vitest suite in $WEB_REL..."
   pushd "$REPO_ROOT/$WEB_REL" >/dev/null
@@ -76,28 +88,33 @@ if [ "$WEB_ENABLED" = "true" ] && [ -n "$WEB_REL" ] && [ -f "$REPO_ROOT/$WEB_REL
     npx oxlint -c "$SCRIPT_DIR/.oxlintrc.json" --deny-warnings --format json . > "$REPORT_DIR/oxlint-report.json"
   fi
   if npm run | grep -q "test"; then
-    npm run test -- --run --reporter=json --outputFile="$REPORT_DIR/vitest-results.json" || npm test
+    npm run test -- --run --reporter=json --outputFile="$REPORT_DIR/vitest-results.json"
   fi
   popd >/dev/null
 fi
 
-# Optional Stryker.NET Mutation Testing (configured via oss_tools.enable_stryker_mutation)
+# Optional Stryker.NET Mutation Testing (supports differential PR --since:<branch>)
 STRYKER_ENABLED="false"
 STRYKER_MIN="80"
+STRYKER_SINCE=""
 if [ -f "$CONFIG_FILE" ] && command -v "$PYTHON_BIN" >/dev/null 2>&1; then
-  STRYKER_ENABLED="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(str((d.get("oss_tools") or {}).get("enable_stryker_mutation", False)).lower())' "$CONFIG_FILE" 2>/dev/null || echo "false")"
-  STRYKER_MIN="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("oss_tools") or {}).get("stryker_threshold_break", 80))' "$CONFIG_FILE" 2>/dev/null || echo "80")"
+  STRYKER_ENABLED="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8-sig")); print(str((d.get("oss_tools") or {}).get("enable_stryker_mutation", False)).lower())' "$CONFIG_FILE" 2>/dev/null || echo "false")"
+  STRYKER_MIN="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8-sig")); print((d.get("oss_tools") or {}).get("stryker_threshold_break", 80))' "$CONFIG_FILE" 2>/dev/null || echo "80")"
+  STRYKER_SINCE="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8-sig")); print((d.get("oss_tools") or {}).get("stryker_since_branch", ""))' "$CONFIG_FILE" 2>/dev/null || true)"
 fi
 if [ -f "$SCRIPT_DIR/run-stryker.py" ]; then
   STRYKER_ARGS=(--repo-root "${WORK_ROOT:-$REPO_ROOT}" --output-dir "$REPORT_DIR" --min-score "$STRYKER_MIN")
   [ "$STRYKER_ENABLED" = "true" ] && STRYKER_ARGS+=(--enabled)
+  [ -n "$STRYKER_SINCE" ] && STRYKER_ARGS+=(--since "$STRYKER_SINCE")
   "$PYTHON_BIN" "$SCRIPT_DIR/run-stryker.py" "${STRYKER_ARGS[@]}"
 fi
 
-# Optional Python AI-Automations test suite
+# Python AI-Automations test suite (emits unittest-results.json for HTML report)
 if [ -d "$REPO_ROOT/ai-automations/tests" ]; then
   echo "[INFO] Running AI-Automations Python tests..."
-  "$PYTHON_BIN" -W error::DeprecationWarning -m unittest discover -s "$REPO_ROOT/ai-automations/tests" -v
+  "$PYTHON_BIN" "$SCRIPT_DIR/run-python-tests.py" \
+    --tests-dir "$REPO_ROOT/ai-automations/tests" \
+    --output "$REPORT_DIR/unittest-results.json"
 fi
 
 echo "[PASS] Stage 1 Static Analysis & Testing Pyramid passed."

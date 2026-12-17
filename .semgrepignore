@@ -29,8 +29,9 @@ venv/
 .venv/
 env/
 
-# Generated security & CI reports
-deployments/reports/
+# Generated security & CI reports (keep deployments/reports/*.py & *.sh scanned!)
+deployments/reports/20*/
+deployments/reports/latest-release.html
 security-reports/
 zap-reports/
 reports/

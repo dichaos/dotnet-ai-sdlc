@@ -18,7 +18,7 @@ Use this skill when bootstrapping the `.NET` AI-SDLC Starter Kit in a **brand-ne
 | Component | Status | How Step 3 Configures It |
 | :--- | :--- | :--- |
 | **Tree-Sitter AST, Hybrid RAG, Test Pyramid Gate, Coverage, License Check, Dependency Check** | Portable | Auto-discovers `*.sln`/`*.slnx`, `*.csproj`, `package.json`, `devsecops.config.json` |
-| **`deployments/deploy/deploy.*` & `remote-deploy.sh` & `generate-production-config.py`** | **Host/Target-Specific** | Configured in `deploy.config.json` (`local` Compose vs `remote` SSH host/port/user/path) |
+| **`deployments/deploy/deploy.*` & `remote-deploy.sh` & `generate-production-config.py`** | **Host / Cloud-Specific** | Configured in `deploy.config.json` (`local` Compose, `remote` SSH VM, or pluggable `environments.<name>` for GCP Cloud Run/GKE, AWS ECS/EKS/App Runner, Azure Container Apps/AKS, or custom Terraform/Pulumi/Helm commands) |
 | **Database Telemetry Target (`pg_container`, `db_engine`, `pg_user`, `pg_db`)** | **Project-Specific** | Auto-detected from `.csproj` (`Npgsql`/`SqlServer`/`Sqlite`), Compose YAML, and `docker ps`; no deploy-time migrations needed |
 | **OpenAPI DAST, `/health` & Frontend SPA (`openapi_url`, `dast_mode`, `frontend_path`)** | **Project-Specific** | Auto-detected from `Program.cs` (`.NET 8` `/swagger/v1/swagger.json` vs `.NET 9+` `/openapi/v1.json`), `launchSettings.json`, and `package.json` |
 | **Stage-0 Pre-Deploy AI Runner (`stage0_runner`)** | **Machine-Specific** | Auto-probes PATH for `agy`, `claude`, `codex`, `gemini` and persists choice (`auto` / `local-rag` / CLI / `custom`) into `devsecops.config.json` |
@@ -38,7 +38,10 @@ Use this skill when bootstrapping the `.NET` AI-SDLC Starter Kit in a **brand-ne
 
 2. **Confirm Project-Specific Decisions with the User (Use `ask_question`)**
    Present detected defaults and ask only for overrides:
-   - **Deployment Target Mode**: `local` (Docker Compose only) vs. `remote` (SSH host IP/DNS, SSH port, SSH user, remote directory)
+   - **Deployment Target & Cloud Provider**:
+     - `local` (`docker-compose-local`)
+     - `remote` (`docker-compose-ssh`: SSH host IP/DNS, port, user, remote directory)
+     - **Higher Cloud / Cluster Environment** (`staging` / `prod` / `cloud` using `gcp-cloud-run`, `aws-ecs`, `azure-container-apps`, `kubernetes-helm`, or `custom-command` with exact `deploy_command` + optional `post_deploy_health_url` — see `docs/CLOUD_AND_HIGHER_ENV_DEPLOYMENT.md`)
    - **Database Telemetry (`pg_stat_statements`)**: confirm detected `db_engine` (`postgres` | `sqlserver` | `sqlite` | `none`) and Docker container/user/db (no migration commands needed)
    - **OpenAPI DAST & Frontend**: confirm detected `api_port`, `/health` path, `openapi_url` (`/swagger/v1/swagger.json` vs `/openapi/v1.json`), `dast_mode` (`if-running` vs `required`), and `frontend_enabled`
    - **Stage-0 Pre-Deploy Runner**: choose `auto` (use detected CLI or fallback), `local-rag` (100% offline/deterministic `codebase-rag`), `agy`, `claude`, `codex`, `gemini`, or `custom` shell command
@@ -49,7 +52,11 @@ Use this skill when bootstrapping the `.NET` AI-SDLC Starter Kit in a **brand-ne
    python3 ai-automations/orchestration/setup_deployment_env.py \
      --repo-root . \
      --project-name "<ProjectName>" \
-     --deploy-target "<local|remote>" \
+     --deploy-target "<local|remote|staging|prod>" \
+     --deploy-provider "<docker-compose-local|docker-compose-ssh|gcp-cloud-run|aws-ecs|azure-container-apps|kubernetes-helm|custom-command>" \
+     --deploy-command "<optional cloud/Helm/Terraform deploy command>" \
+     --post-deploy-health-url "<optional https://api.example.com/health>" \
+     --env-name "<optional named environment key e.g. staging or prod>" \
      --target-host "<host-or-localhost>" \
      --ssh-port "<port>" \
      --ssh-user "<user>" \

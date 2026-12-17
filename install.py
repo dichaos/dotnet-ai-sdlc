@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Installer for IndieBuilder-AI-SDLC (.NET + Grafana/Loki Edition).
+"""Installer & Bootstrapper for dotnet-ai-sdlc (.NET + Grafana/Loki Edition).
 
-Installs the complete autonomous .NET AI-SDLC command center into any target repository:
-  - .agents/ (9 custom subagents, 7 skills + references, always-on rule, OS-patched hooks.json)
-  - GEMINI.md, AGENTS.md, .editorconfig, .semgrepignore, Directory.Build.props
-  - ai-automations/ (Tree-Sitter AST parser, codebase-rag MCP, orchestration, workflows, RAG, observability)
-  - deployments/ (master ci-gate.{sh,ps1}, static-analysis, security-checks, deploy, collate-report.py)
-  - infrastructure/monitoring/ (Prometheus + Grafana + Loki + Grafana Alloy stack)
-  - docs/ (architecture blueprints, ADRs, SETUP_DEPLOYMENT_PROMPT.md)
-  - Auto-runs setup_deployment_env.py discovery to pre-populate devsecops.config.json & deploy.config.json
-  - Registers `codebase-rag` in mcp_config.json (without overwriting existing MCP servers)
-  - Optionally installs 3 isolated SRE scheduled automation sidecars (--install-sre-automation)
+Supports TWO workflows cleanly:
+  1. New Project (Clone / GitHub Template):
+       git clone https://github.com/dichaos/dotnet-ai-sdlc.git MyNewApp
+       cd MyNewApp && python3 install.py --target . --install-sre-automation
+     Bootstraps in-place (patches hooks.json, registers codebase-rag MCP, installs SRE sidecars,
+     and runs topology discovery) while leaving `src/` 100% empty for your .NET source code.
+
+  2. Existing .NET Project:
+       python3 dotnet-ai-sdlc/install.py --target /path/to/MyExistingRepo --install-sre-automation
+     Copies .agents/, GEMINI.md, AGENTS.md, .editorconfig, .semgrepignore, Directory.Build.props,
+     ai-automations/, deployments/, infrastructure/monitoring/, docs/, and .github/ cleanly into
+     the target repo without touching its `src/` folder.
 """
 
 from __future__ import annotations
@@ -25,23 +27,24 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 KIT_ROOT = Path(__file__).resolve().parent
-SRC_ROOT = KIT_ROOT / "src"
-
-ORCHESTRATION_DIR = SRC_ROOT / "orchestration"
+ORCHESTRATION_DIR = KIT_ROOT / "ai-automations" / "orchestration"
 if str(ORCHESTRATION_DIR) not in sys.path:
     sys.path.insert(0, str(ORCHESTRATION_DIR))
 
 from setup_deployment_env import apply_configuration, discover_project_topology  # noqa: E402
 
 
-IGNORE_PATTERNS = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store")
-
-
-def _copy_tree(src: Path, dst: Path, overwrite: bool = True, copied: List[str] | None = None) -> None:
-    if not src.exists():
+def _copy_tree(
+    src: Path,
+    dst: Path,
+    overwrite: bool = True,
+    copied: List[str] | None = None,
+    skip_dirs: tuple[str, ...] = ("__pycache__", ".git", ".pytest_cache"),
+) -> None:
+    if not src.exists() or src.resolve() == dst.resolve():
         return
     for root, dirs, files in os.walk(src):
-        dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git", ".pytest_cache")]
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
         rel_dir = Path(root).relative_to(src)
         target_dir = dst / rel_dir
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -50,6 +53,8 @@ def _copy_tree(src: Path, dst: Path, overwrite: bool = True, copied: List[str] |
                 continue
             src_file = Path(root) / fname
             dst_file = target_dir / fname
+            if src_file.resolve() == dst_file.resolve():
+                continue
             if dst_file.exists() and not overwrite:
                 continue
             shutil.copy2(src_file, dst_file)
@@ -65,20 +70,19 @@ def _copy_tree(src: Path, dst: Path, overwrite: bool = True, copied: List[str] |
 def _copy_file_if_allowed(src: Path, dst: Path, force: bool, copied: List[str]) -> None:
     if not src.is_file():
         return
-    if dst.exists() and not force:
+    if dst.exists() and (src.resolve() == dst.resolve() or not force):
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
     copied.append(dst.as_posix())
 
 
-def _patch_hooks_json(hooks_path: Path, python_exe: str, repo_root: Path) -> None:
+def _patch_hooks_json(hooks_path: Path, python_exe: str) -> None:
     if not hooks_path.is_file():
         return
     raw = hooks_path.read_text(encoding="utf-8")
     data = json.loads(raw)
     serialized = json.dumps(data, indent=2)
-    # Replace generic python3 reference with caller's python interpreter if explicitly provided and portable
     hook_script = "ai-automations/hooks/pre_write_ast_gate.py"
     if "python3 ai-automations/hooks/pre_write_ast_gate.py" in serialized and python_exe:
         serialized = serialized.replace(
@@ -168,79 +172,88 @@ def install_kit(
     target.mkdir(parents=True, exist_ok=True)
     eff_gemini = (gemini_config_dir or (Path.home() / ".gemini" / "config")).resolve()
     eff_python = python_executable or sys.executable
+    in_place = target == KIT_ROOT.resolve()
 
     copied: List[str] = []
 
-    # 1. Antigravity .agents/ core (agents, skills, references, always-on rule, hooks.json, mcp_config.json)
-    agents_dst = target / ".agents"
-    _copy_tree(SRC_ROOT / "antigravity" / "agents", agents_dst / "agents", overwrite=True, copied=copied)
-    _copy_tree(SRC_ROOT / "antigravity" / "skills", agents_dst / "skills", overwrite=True, copied=copied)
-    _copy_tree(SRC_ROOT / "antigravity" / "rules", agents_dst / "rules", overwrite=True, copied=copied)
-    _copy_file_if_allowed(SRC_ROOT / "antigravity" / "hooks.json", agents_dst / "hooks.json", force=True, copied=copied)
-    _copy_file_if_allowed(SRC_ROOT / "antigravity" / "mcp_config.json", agents_dst / "mcp_config.json", force=force_configs, copied=copied)
-    _patch_hooks_json(agents_dst / "hooks.json", eff_python, target)
+    if not in_place:
+        # 1. Antigravity .agents/ core
+        agents_src = KIT_ROOT / ".agents"
+        agents_dst = target / ".agents"
+        _copy_tree(agents_src / "agents", agents_dst / "agents", overwrite=True, copied=copied)
+        _copy_tree(agents_src / "skills", agents_dst / "skills", overwrite=True, copied=copied)
+        _copy_tree(agents_src / "rules", agents_dst / "rules", overwrite=True, copied=copied)
+        _copy_file_if_allowed(agents_src / "hooks.json", agents_dst / "hooks.json", force=True, copied=copied)
+        _copy_file_if_allowed(agents_src / "mcp_config.json", agents_dst / "mcp_config.json", force=force_configs, copied=copied)
 
-    # 2. Root agent rules & .NET quality configs
-    for root_name in ("GEMINI.md", "AGENTS.md"):
-        _copy_file_if_allowed(SRC_ROOT / "antigravity" / root_name, target / root_name, force=force_configs, copied=copied)
-    for cfg_name in (".editorconfig", ".semgrepignore", "Directory.Build.props"):
-        _copy_file_if_allowed(SRC_ROOT / "config" / cfg_name, target / cfg_name, force=force_configs, copied=copied)
+        # 2. Root agent rules & .NET quality configs
+        for root_name in ("GEMINI.md", "AGENTS.md", ".editorconfig", ".semgrepignore", "Directory.Build.props"):
+            _copy_file_if_allowed(KIT_ROOT / root_name, target / root_name, force=force_configs, copied=copied)
 
-    # 3. ai-automations/ runtime (mcp, hooks, orchestration, scripts, workflows, rag, templates, observability, rules)
-    ai_dst = target / "ai-automations"
-    for sub in ("mcp", "hooks", "orchestration", "scripts", "workflows", "templates", "observability"):
-        _copy_tree(SRC_ROOT / sub, ai_dst / sub, overwrite=True, copied=copied)
+        # 3. ai-automations/ runtime (omit kit self-tests when installing into another project)
+        ai_src = KIT_ROOT / "ai-automations"
+        ai_dst = target / "ai-automations"
+        for sub in ("mcp", "hooks", "orchestration", "scripts", "workflows", "templates", "observability"):
+            _copy_tree(ai_src / sub, ai_dst / sub, overwrite=True, copied=copied)
+        _copy_tree(ai_src / "rag", ai_dst / "rag", overwrite=force_configs, copied=copied)
+        _copy_tree(ai_src / "rules", ai_dst / "rules", overwrite=force_configs, copied=copied)
+        _copy_file_if_allowed(
+            ai_src / "rag" / "sre-agent-state.json",
+            ai_dst / "state" / "sre-agent-state.json",
+            force=False,
+            copied=copied,
+        )
 
-    _copy_tree(SRC_ROOT / "rag", ai_dst / "rag", overwrite=force_configs, copied=copied)
-    _copy_tree(SRC_ROOT / "rules", ai_dst / "rules", overwrite=force_configs, copied=copied)
-    _copy_tree(SRC_ROOT / "config" / "Logging", ai_dst / "templates" / "dotnet" / "Logging", overwrite=True, copied=copied)
-    _copy_tree(SRC_ROOT / "dotnet-templates", ai_dst / "templates" / "dotnet", overwrite=True, copied=copied)
+        # 4. Deployments, GitHub workflows & Docs (skip docs/images README banners)
+        _copy_tree(KIT_ROOT / "deployments", target / "deployments", overwrite=True, copied=copied)
+        _copy_file_if_allowed(
+            KIT_ROOT / ".github" / "pull_request_template.md",
+            target / ".github" / "pull_request_template.md",
+            force=force_configs,
+            copied=copied,
+        )
+        _copy_file_if_allowed(
+            KIT_ROOT / ".github" / "workflows" / "ai-sdlc-ci-gate.yml",
+            target / ".github" / "workflows" / "ai-sdlc-ci-gate.yml",
+            force=force_configs,
+            copied=copied,
+        )
+        _copy_tree(
+            KIT_ROOT / "docs",
+            target / "docs",
+            overwrite=force_configs,
+            copied=copied,
+            skip_dirs=("__pycache__", ".git", "images"),
+        )
 
-    # Crash-safe initial SRE checkpoint file in ai-automations/state/
-    _copy_file_if_allowed(
-        SRC_ROOT / "rag" / "sre-agent-state.json",
-        ai_dst / "state" / "sre-agent-state.json",
-        force=False,
+    # Mirror observability assets to infrastructure/monitoring/ if absent
+    _copy_tree(
+        KIT_ROOT / "ai-automations" / "observability",
+        target / "infrastructure" / "monitoring",
+        overwrite=force_configs,
         copied=copied,
     )
 
-    # 4. Deployments & Infrastructure Observability
-    _copy_tree(SRC_ROOT / "deployments", target / "deployments", overwrite=True, copied=copied)
-    # Restore user deploy.config.json preservation when not --force-configs
-    _copy_tree(SRC_ROOT / "observability", target / "infrastructure" / "monitoring", overwrite=force_configs, copied=copied)
-    _copy_file_if_allowed(
-        SRC_ROOT / "templates" / "pull-request-template.md",
-        target / ".github" / "pull_request_template.md",
-        force=force_configs,
-        copied=copied,
-    )
-    _copy_file_if_allowed(
-        SRC_ROOT / "templates" / "ci" / "github-actions-ci-gate.yml",
-        target / ".github" / "workflows" / "ai-sdlc-ci-gate.yml",
-        force=force_configs,
-        copied=copied,
-    )
+    # Patch hooks.json with active Python interpreter
+    _patch_hooks_json(target / ".agents" / "hooks.json", eff_python)
 
-    # 5. Documentation blueprints (preserve user PRD/backlog/existing ADRs unless --force-configs)
-    _copy_tree(SRC_ROOT / "docs", target / "docs", overwrite=force_configs, copied=copied)
-
-    # 6. Auto-discover .NET topology and populate devsecops.config.json & deploy.config.json
+    # Auto-discover .NET topology and populate devsecops.config.json & deploy.config.json
     discovery: Dict[str, Any] = {}
     written_cfg: Dict[str, str] = {}
     if auto_discover:
         discovery = discover_project_topology(target)
         written_cfg = apply_configuration(target, discovery)
 
-    # 7. Register codebase-rag in Antigravity MCP config
+    # Register codebase-rag in Antigravity MCP config
     mcp_cfg_path = _register_mcp_server(eff_gemini, target, eff_python)
 
-    # 8. Optional SRE sidecars
+    # Optional SRE sidecars
     sre_sidecars: List[str] = []
     if install_sre_automation:
         sre_sidecars = _install_sre_sidecars(eff_gemini, target)
 
     return {
-        "status": "installed",
+        "status": "bootstrapped_in_place" if in_place else "installed",
         "target": target.as_posix(),
         "files_copied_count": len(copied),
         "mcp_config_path": mcp_cfg_path.as_posix(),
@@ -251,8 +264,8 @@ def install_kit(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Install IndieBuilder-AI-SDLC (.NET + Grafana/Loki Edition) into a target repo.")
-    parser.add_argument("--target", type=Path, required=True, help="Target .NET repository path")
+    parser = argparse.ArgumentParser(description="Install or bootstrap dotnet-ai-sdlc (.NET + Grafana/Loki Edition).")
+    parser.add_argument("--target", type=Path, default=Path.cwd(), help="Target .NET repository path (use '.' when cloned directly)")
     parser.add_argument("--force-configs", action="store_true", help="Overwrite existing GEMINI.md, .editorconfig, docs, and rules configs")
     parser.add_argument("--install-sre-automation", action="store_true", help="Install 3 isolated SRE cron/sidecar manifests")
     parser.add_argument("--skip-auto-discover", action="store_true", help="Skip automatic .sln/.csproj topology discovery")

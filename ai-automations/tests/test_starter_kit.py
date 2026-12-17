@@ -11,10 +11,10 @@ import time
 import unittest
 from pathlib import Path
 
-KIT_ROOT = Path(__file__).resolve().parents[1]
-SRC_MCP = KIT_ROOT / "src" / "mcp"
-SRC_ORCH = KIT_ROOT / "src" / "orchestration"
-SRC_HOOKS = KIT_ROOT / "src" / "hooks"
+KIT_ROOT = Path(__file__).resolve().parents[2]
+SRC_MCP = KIT_ROOT / "ai-automations" / "mcp"
+SRC_ORCH = KIT_ROOT / "ai-automations" / "orchestration"
+SRC_HOOKS = KIT_ROOT / "ai-automations" / "hooks"
 
 for p in (KIT_ROOT, SRC_MCP, SRC_ORCH):
     if str(p) not in sys.path:

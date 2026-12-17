@@ -1,4 +1,4 @@
-# IndieBuilder-AI-SDLC (.NET + Grafana/Loki Edition)
+# dotnet-ai-sdlc (.NET + Grafana/Loki Edition)
 
 Built specifically for **Google Antigravity**, this 100% free open-source **AI-SDLC & DevSecOps starter kit** is designed for **home labs, solo builders, and startups** that want to ship **professional-grade `.NET` software** with just a **$200/year subscription** — pairing human-gated multi-agent automation (ASP.NET Core, Clean Architecture, EF Core, Reqnroll BDD, optional React/TypeScript SPA) with local DevSecOps gates and always-on **Grafana + Loki + Prometheus + Grafana Alloy (OTLP)** observability.
 
@@ -139,11 +139,22 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### Step 2 — Install the Kit into Your `.NET` Repository
-```bash
-python3 install.py --target /path/to/MyDotNetRepo --install-sre-automation
-```
-This installs `.agents/`, `GEMINI.md`, `AGENTS.md`, `.editorconfig`, `Directory.Build.props`, `.semgrepignore`, `ai-automations/`, `deployments/`, `infrastructure/monitoring/`, `docs/`, `.github/workflows/ai-sdlc-ci-gate.yml`, registers `codebase-rag` in `~/.gemini/config/mcp_config.json`, and runs initial topology discovery.
+### Step 2 — Clone for a New Project OR Install into an Existing `.NET` Repository
+
+`src/` is kept **empty and reserved exclusively for your `.NET` application source code**. All AI-SDLC rules, configs, agents, CI gates, and observability files live cleanly outside `src/` (`.agents/`, `ai-automations/`, `deployments/`, `docs/`, `.editorconfig`, `Directory.Build.props`, `GEMINI.md`).
+
+* **Option A — Starting a brand-new `.NET` project (clone directly & bootstrap in-place):**
+  ```bash
+  git clone https://github.com/dichaos/dotnet-ai-sdlc.git MyNewDotNetApp
+  cd MyNewDotNetApp
+  python3 install.py --target . --install-sre-automation
+  ```
+* **Option B — Adding to an existing `.NET` repository:**
+  ```bash
+  git clone https://github.com/dichaos/dotnet-ai-sdlc.git
+  python3 dotnet-ai-sdlc/install.py --target /path/to/MyExistingRepo --install-sre-automation
+  ```
+This installs or bootstraps `.agents/`, `GEMINI.md`, `AGENTS.md`, `.editorconfig`, `Directory.Build.props`, `.semgrepignore`, `ai-automations/`, `deployments/`, `infrastructure/monitoring/`, `docs/`, `.github/workflows/ai-sdlc-ci-gate.yml`, registers `codebase-rag` in `~/.gemini/config/mcp_config.json`, and runs initial topology discovery.
 
 ### Step 3 — (Optional) Install Free Local OSS Security & CI Tools
 ```bash
@@ -189,5 +200,5 @@ Open **`deployments/reports/latest-release.html`** to inspect test pyramid tiers
 ## 6. Running Kit Verification Tests
 
 ```bash
-/opt/homebrew/bin/python3 -W error::DeprecationWarning -m unittest discover -s tests -v
+/opt/homebrew/bin/python3 -W error::DeprecationWarning -m unittest discover -s ai-automations/tests -v
 ```

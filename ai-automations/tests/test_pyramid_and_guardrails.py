@@ -10,9 +10,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-KIT_ROOT = Path(__file__).resolve().parents[1]
-SRC_ORCH = KIT_ROOT / "src" / "orchestration"
-SRC_DEP = KIT_ROOT / "src" / "deployments"
+KIT_ROOT = Path(__file__).resolve().parents[2]
+SRC_ORCH = KIT_ROOT / "ai-automations" / "orchestration"
+SRC_DEP = KIT_ROOT / "deployments"
 if str(SRC_ORCH) not in sys.path:
     sys.path.insert(0, str(SRC_ORCH))
 

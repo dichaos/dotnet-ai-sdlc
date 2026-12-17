@@ -10,9 +10,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-KIT_ROOT = Path(__file__).resolve().parents[1]
-SRC_ORCH = KIT_ROOT / "src" / "orchestration"
-SRC_SCRIPTS = KIT_ROOT / "src" / "scripts"
+KIT_ROOT = Path(__file__).resolve().parents[2]
+SRC_ORCH = KIT_ROOT / "ai-automations" / "orchestration"
+SRC_SCRIPTS = KIT_ROOT / "ai-automations" / "scripts"
 for p in (SRC_ORCH, SRC_SCRIPTS):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
@@ -126,7 +126,7 @@ class TestSetupDeploymentEnvironment(unittest.TestCase):
             dep_dir = root / "deployments" / "deploy"
             dep_dir.mkdir(parents=True)
             for fname in ("deploy.sh", "deploy.config.json", "generate-production-config.py"):
-                (dep_dir / fname).write_text((KIT_ROOT / "src" / "deployments" / "deploy" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+                (dep_dir / fname).write_text((KIT_ROOT / "deployments" / "deploy" / fname).read_text(encoding="utf-8"), encoding="utf-8")
             proc = subprocess.run(
                 ["bash", str(dep_dir / "deploy.sh"), "remote"],
                 cwd=root,
@@ -138,25 +138,31 @@ class TestSetupDeploymentEnvironment(unittest.TestCase):
             self.assertIn("setup-deployment-env", proc.stderr)
 
     def test_observability_dashboards_valid_json_and_zero_leaks_or_migrations(self) -> None:
-        dash_dir = KIT_ROOT / "src" / "observability" / "grafana" / "dashboards"
+        dash_dir = KIT_ROOT / "ai-automations" / "observability" / "grafana" / "dashboards"
         dashboards = sorted(dash_dir.glob("*.json"))
         self.assertGreaterEqual(len(dashboards), 4)
         for d in dashboards:
             parsed = json.loads(d.read_text(encoding="utf-8"))
             self.assertTrue(parsed.get("title"), f"Dashboard missing title: {d.name}")
 
+        # Verify src/ stays clean for user .NET source code (only .gitkeep)
+        src_entries = [p.name for p in (KIT_ROOT / "src").iterdir()]
+        self.assertEqual(src_entries, [".gitkeep"], f"src/ should remain reserved for user .NET code: {src_entries}")
+
         forbidden_markers = ("eTrack2", "ePressure", "lafarge-gr", "192.168.8.34", "etrack2-rag", "ActCrm", "db_migration_command", "DB_MIGRATION_CMD")
-        for path in sorted((KIT_ROOT / "src").rglob("*")):
-            if not path.is_file() or "__pycache__" in path.parts:
-                continue
-            if path.suffix in (".py", ".sh", ".ps1", ".json", ".yml", ".yaml", ".md", ".cs", ".config", ".runsettings", ".template"):
-                text = path.read_text(encoding="utf-8", errors="ignore")
-                for marker in forbidden_markers:
-                    self.assertNotIn(
-                        marker.lower(),
-                        text.lower(),
-                        f"Found forbidden marker '{marker}' in generic kit file: {path}",
-                    )
+        scan_roots = (KIT_ROOT / ".agents", KIT_ROOT / "ai-automations", KIT_ROOT / "deployments", KIT_ROOT / "docs")
+        for scan_root in scan_roots:
+            for path in sorted(scan_root.rglob("*")):
+                if not path.is_file() or "__pycache__" in path.parts or "tests" in path.parts:
+                    continue
+                if path.suffix in (".py", ".sh", ".ps1", ".json", ".yml", ".yaml", ".md", ".cs", ".config", ".runsettings", ".template"):
+                    text = path.read_text(encoding="utf-8", errors="ignore")
+                    for marker in forbidden_markers:
+                        self.assertNotIn(
+                            marker.lower(),
+                            text.lower(),
+                            f"Found forbidden marker '{marker}' in generic kit file: {path}",
+                        )
 
 
 if __name__ == "__main__":

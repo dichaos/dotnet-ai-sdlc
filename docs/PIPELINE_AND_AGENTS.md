@@ -35,8 +35,24 @@ During Gate 2 or PR reviews, writing `#ai-pin: <rule>` or `#ai-ignore: <signatur
 
 ### Trigger Cadence
 - **Automatic in Feature / Bug Pipeline (`ai-sdlc` / `dev-triad`):** `QA-spec-agent`, `triad-enricher-agent`, `triad-fixer-agent`, plus 0-token CLI `triad_evaluator.py` & `run_local_devsecops.py`.
-- **Manual / On-Demand:** `setup-deployment-env` (once per repo or new cloud target), `sec-dast-agent` (live API DAST), `deploy-via-ci-gate`.
+- **Manual / On-Demand:** `setup-deployment-env` (once per repo or new cloud target), `sec-dast-agent` (live API DAST), `deploy-via-ci-gate`, `run_clean_room_validation.py`.
 - **Scheduled Automations (`install.py --install-sre-automation`) or Manual (`sre-healer`):** 3 project-scoped sidecars in `~/.gemini/config/automations/sre-*-<project>.json`. Fixes are staged on `sre/<slug>` branches—never pushed directly to `main`.
+
+### Hard Script Enforcement vs. Agent-Managed Convention
+`dotnet-ai-sdlc` intentionally **reuses your coding agent's existing harness** (Antigravity, Claude Code, Codex, Cursor) rather than introducing a separate LLM agent runtime. Senior engineers evaluating the kit should know exactly which guarantees are enforced deterministically by code versus managed by the host agent's workflow instructions:
+
+| Control | Enforcement Type | Mechanism |
+| :--- | :--- | :--- |
+| **SA1402, Layer Boundaries, Concrete `DbContext`, Read-Only Queries** | **Hard (Script / Hook)** | `pre_write_ast_gate.py` (`PreToolUse` fail-closed) + `triad_evaluator.py` |
+| **Gate-1 `.feature` & 4-Tier Pyramid Immutability (`Unit >= BDD`, No Skips)** | **Hard (Script)** | `triad_evaluator.py --require-locks` (SHA-256 locks + active test counting) |
+| **Protected Harness Integrity (`Directory.Build.props`, `.editorconfig`, `deployments/`)** | **Hard (Script)** | `triad_evaluator.py --check-harness-integrity` & `run_clean_room_validation.py` |
+| **Zero Compiler Warnings, Line/Branch Coverage, SAST/SCA/SBOM/Licenses** | **Hard (Compiler / CI)** | `TreatWarningsAsErrors=true`, `check-coverage.py`, `run_local_devsecops.py`, `ci-gate.sh` |
+| **Max-5-Cycles Cap & `allowed_files` / `do_not_touch` Scope** | **Hard (Opt-In CLI) / Soft (Default)** | Hard-enforced when calling `triad_evaluator.py --ticket-id <slug> --scope-plan <plan.json>`; otherwise agent-managed |
+| **Pausing at Human Gates 0, 1, 2 & Selecting Track S / M / L** | **Soft locally / Hard in Cloud CI** | Agent-managed in interactive desktop chat; hard-enforced via GitHub/GitLab PR labels & branch protection in CI |
+
+### Why There Is No Custom Dev Orchestrator
+- **SRE runs cleanly in parallel** because Prometheus, Loki, and PostgreSQL triage are strictly read-only and conflict-free.
+- **Development deliberately avoids a bespoke multi-agent orchestrator.** Introducing a custom coordinator only earns its complexity when consolidating independent plans or merging/testing concurrent edits from multiple coding agents. For solo builders and small teams, **Lean Mode** (primary agent harness + 0-token deterministic CLI gates) delivers higher reliability at lower token cost. When parallel tickets are truly independent (e.g., separate vertical slices), use native `git worktree` sandboxes or parallel CI PR jobs rather than custom orchestration code.
 
 ---
 
@@ -45,10 +61,12 @@ During Gate 2 or PR reviews, writing `#ai-pin: <rule>` or `#ai-ignore: <signatur
 Built to stay fast and affordable on both a **\$200/year Antigravity subscription** and **cloud per-token API runners**:
 
 1. **Zero Rule Duplication (`~65%` Less Always-On Overhead):** `GEMINI.md` is the compact single source of truth; `AGENTS.md` is a 6-line cross-tool pointer; `.agents/rules/mandatory-ai-sdlc.md` holds only the Risk-Tier table.
-2. **Two-Stage Progressive RAG + Single-Call Context Bundle (`~80%` Fewer RAG Tokens):**
+2. **Two-Stage Progressive RAG + Shared Ticket Context Bundle (`~80%` Fewer RAG Tokens):**
    - `hybrid_rag_mcp.py` caches parsed AST/Markdown chunks incrementally on disk (`.agents/.cache/rag-chunks.json`), skips already-loaded `GEMINI.md`/`AGENTS.md`, and drops irrelevant hits via `min_score`.
    - `search_hybrid_rag` defaults to `mode="summary"` (compact 280-char snippets within `max_chars=3200`) with `get_chunk(chunk_id)` for on-demand hydration.
    - `get_feature_context_bundle(ticket_summary, pattern_types)` replaces 6–10 sequential tool calls with **1 token-budgeted round-trip**.
+   - **Shared Ticket Context Snapshot (for Multi-Agent / Parallel Work):** Call `materialize_ticket_context_bundle` (MCP) or `python3 ai-automations/mcp/hybrid_rag_mcp.py --write-ticket-bundle <ticket-id> --summary "<summary>"` once at Stage 0 / Gate 0 to freeze `.agents/.cache/tickets/<slug>/context-bundle.{json,md}`. QA, Enricher, Fixer, and parallel workers all share that exact snapshot while retaining on-demand MCP search for edge cases.
+   - **Optional External Integrations:** Ticketing systems (Jira, Linear, GitHub Issues) and notifications (email, Slack) remain strictly optional adapters outside the core kit so zero external accounts or API tokens are required to run locally.
 3. **Error-First Diagnostic Compression (`<=400` Tokens on Retries):** `triad_evaluator.py` parses MSBuild compiler errors (`file(line,col): error CSxxxx`), failed xUnit/Reqnroll assertions, and AST violations into `compact_diagnostics` instead of dumping noisy MSBuild stdout tails.
 4. **0-Token Deterministic Gates + Complexity Routing:** Evaluators and security scanners execute directly via shell (`0` LLM tokens); `flash` handles spec/grounding; `pro` handles complex domain synthesis and Cycle 2+ root-cause fixes; static instructions stay at the top of prompts for high prompt-cache hit rates.
 5. **Local Agent Eval Telemetry:** Every `triad_evaluator.py` run and `pre_write_ast_gate.py` denial appends a lightweight JSONL record to `.agents/.metrics/`. Inspect your factory's health anytime:

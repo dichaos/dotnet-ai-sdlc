@@ -16,6 +16,7 @@ during every Triad cycle to verify:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import glob
 import hashlib
 import json
@@ -43,6 +44,22 @@ from ast_parser import audit_source_guardrails  # noqa: E402
 DEFAULT_FEATURE_LOCK = Path(".agents/triad-gate1.lock.json")
 DEFAULT_PLAN_LOCK = Path(".agents/triad-gate1-plan.lock.json")
 PYRAMID_TIERS = ("unit", "integration", "architecture", "bdd")
+
+# Harness & guardrail files that a feature-coding agent must NOT silently weaken during a Dev Triad loop
+PROTECTED_HARNESS_PATHS: tuple[str, ...] = (
+    "Directory.Build.props",
+    ".editorconfig",
+    ".semgrepignore",
+    ".agents/hooks.json",
+    "ai-automations/hooks/",
+    "ai-automations/orchestration/triad_evaluator.py",
+    "ai-automations/mcp/ast_parser.py",
+    "deployments/ci-gate.sh",
+    "deployments/ci-gate.ps1",
+    "deployments/static-analysis/",
+    "deployments/security-checks/",
+    "deployments/reports/",
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -294,8 +311,8 @@ def verify_pyramid_implementation(
     return len(violations) == 0, details, violations
 
 
-def collect_modified_files(repo_root: Path) -> List[Path]:
-    """Returns modified/untracked source files from git status."""
+def collect_all_changed_rel_paths(repo_root: Path) -> List[str]:
+    """Returns all modified/added/untracked repo-relative POSIX paths from git status."""
     res = subprocess.run(
         ["git", "status", "--porcelain"],
         cwd=repo_root,
@@ -304,13 +321,116 @@ def collect_modified_files(repo_root: Path) -> List[Path]:
     )
     if res.returncode != 0:
         return []
-    paths: List[Path] = []
+    rels: List[str] = []
     for line in res.stdout.splitlines():
         if len(line) < 4:
             continue
         rel = line[3:].strip().strip('"')
         if " -> " in rel:
             rel = rel.split(" -> ")[-1].strip()
+        norm = rel.replace("\\", "/").lstrip("./")
+        if norm:
+            rels.append(norm)
+    return rels
+
+
+def is_protected_harness_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    for pat in PROTECTED_HARNESS_PATHS:
+        if pat.endswith("/"):
+            if norm.startswith(pat):
+                return True
+        elif norm == pat:
+            return True
+    return False
+
+
+def verify_harness_integrity(changed_paths: List[str], allow_harness_edits: bool = False) -> List[str]:
+    """Blocks unauthorized coding-agent edits to guardrails, Roslyn configs, or evaluator scripts."""
+    if allow_harness_edits:
+        return []
+    violations: List[str] = []
+    for rel in changed_paths:
+        if is_protected_harness_path(rel):
+            violations.append(
+                f"Harness Integrity Violation: '{rel}' is a protected guardrail/evaluator file and cannot be modified "
+                "during a standard feature Dev Triad (pass --allow-harness-edits only for authorized infra tickets)."
+            )
+    return violations
+
+
+def _matches_any_pattern(rel_path: str, patterns: List[str]) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    for raw in patterns:
+        pat = str(raw).replace("\\", "/").lstrip("./").strip()
+        if not pat:
+            continue
+        if pat.endswith("/"):
+            if norm.startswith(pat):
+                return True
+        elif fnmatch.fnmatch(norm, pat) or norm == pat:
+            return True
+    return False
+
+
+def verify_plan_scope(
+    changed_paths: List[str],
+    allowed_files: List[str] | None = None,
+    do_not_touch: List[str] | None = None,
+) -> List[str]:
+    """Hard-enforces Enricher `allowed_files` and `do_not_touch` boundaries against changed paths."""
+    violations: List[str] = []
+    dnt = list(do_not_touch or [])
+    allowed = list(allowed_files or [])
+    for rel in changed_paths:
+        norm = rel.replace("\\", "/").lstrip("./")
+        if norm.startswith(".agents/.") or norm.startswith("deployments/reports/"):
+            continue
+        if dnt and _matches_any_pattern(norm, dnt):
+            violations.append(
+                f"Scope Violation (do_not_touch): '{norm}' is explicitly listed in do_not_touch."
+            )
+        elif allowed and not _matches_any_pattern(norm, allowed):
+            violations.append(
+                f"Scope Violation (allowed_files): '{norm}' is outside the approved Enricher allowed_files list."
+            )
+    return violations
+
+
+def track_cycle_budget(
+    repo_root: Path,
+    ticket_id: str,
+    max_cycles: int = 5,
+    reset: bool = False,
+) -> Dict[str, Any]:
+    """Deterministically persists and enforces the max-cycle escalation cap per ticket."""
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", ticket_id.strip()).strip("-") or "default"
+    metrics_dir = repo_root / ".agents" / ".metrics"
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    state_path = metrics_dir / f"cycles-{slug}.json"
+
+    if reset:
+        state_path.unlink(missing_ok=True)
+        return {"ticket_id": slug, "cycle": 0, "max_cycles": max_cycles, "exceeded": False, "reset": True}
+
+    prev = read_json_file(state_path) or {}
+    next_cycle = int(prev.get("cycle", 0)) + 1
+    exceeded = next_cycle > max_cycles
+    payload = {
+        "ticket_id": slug,
+        "cycle": next_cycle,
+        "max_cycles": max_cycles,
+        "exceeded": exceeded,
+        "updatedAtUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    state_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return payload
+
+
+def collect_modified_files(repo_root: Path) -> List[Path]:
+    """Returns modified/untracked source files from git status."""
+    paths: List[Path] = []
+    for rel in collect_all_changed_rel_paths(repo_root):
         full = repo_root / rel
         if full.is_file() and full.suffix in (".cs", ".ts", ".tsx"):
             paths.append(full)
@@ -416,12 +536,22 @@ def run_evaluation(
     explicit_files: List[Path] | None = None,
     require_locks: bool = False,
     record_metrics: bool = False,
+    check_harness_integrity: bool = False,
+    allow_harness_edits: bool = False,
+    allowed_files: List[str] | None = None,
+    do_not_touch: List[str] | None = None,
+    ticket_id: str = "",
+    max_cycles: int = 5,
+    changed_paths_override: List[str] | None = None,
 ) -> Dict[str, Any]:
     report: Dict[str, Any] = {
         "all_green": False,
         "gate1_integrity_passed": True,
         "pyramid_passed": True,
         "pyramid_details": {},
+        "harness_integrity_passed": True,
+        "scope_passed": True,
+        "cycle_budget": {},
         "ast_passed": True,
         "build_passed": True,
         "tests_passed": True,
@@ -443,6 +573,37 @@ def run_evaluation(
         if record_metrics:
             _record_triad_metric(repo_root, report)
         return report
+
+    # 0. Script-enforced cycle budget cap (when --ticket-id is provided)
+    if ticket_id:
+        cb = track_cycle_budget(repo_root, ticket_id=ticket_id, max_cycles=max_cycles)
+        report["cycle_budget"] = cb
+        if cb["exceeded"]:
+            report["violations"].append(
+                f"Cycle Budget Exceeded: Ticket '{cb['ticket_id']}' reached cycle {cb['cycle']} > max {cb['max_cycles']}. "
+                "HALT autonomous loop, write deployments/reports/triad/escalation-report.md, and request human intervention."
+            )
+            return _finalize()
+
+    # 0b. Harness integrity & Enricher scope enforcement against changed files
+    if check_harness_integrity or allowed_files or do_not_touch:
+        changed_rels = (
+            list(changed_paths_override)
+            if changed_paths_override is not None
+            else collect_all_changed_rel_paths(repo_root)
+        )
+        if check_harness_integrity:
+            h_errs = verify_harness_integrity(changed_rels, allow_harness_edits=allow_harness_edits)
+            if h_errs:
+                report["harness_integrity_passed"] = False
+                report["violations"].extend(h_errs)
+                return _finalize()
+        if allowed_files or do_not_touch:
+            s_errs = verify_plan_scope(changed_rels, allowed_files=allowed_files, do_not_touch=do_not_touch)
+            if s_errs:
+                report["scope_passed"] = False
+                report["violations"].extend(s_errs)
+                return _finalize()
 
     # 1. Verify Human Gate 1 .feature immutability
     if lock_path is not None:
@@ -528,7 +689,20 @@ def main() -> int:
     parser.add_argument("--test-cmd", type=str, default="", help="Targeted feature BDD/unit test command")
     parser.add_argument("--full-test-cmd", type=str, default="", help="Full repository regression test suite command")
     parser.add_argument("--feature-slug", type=str, default="", help="Optional BDD tag/slug filter")
+    parser.add_argument("--check-harness-integrity", action="store_true", help="Fail if protected guardrail/evaluator files were modified")
+    parser.add_argument("--allow-harness-edits", action="store_true", help="Explicitly permit edits to protected harness files")
+    parser.add_argument("--scope-plan", type=Path, help="Optional Enricher JSON plan file containing allowed_files / do_not_touch")
+    parser.add_argument("--ticket-id", type=str, default="", help="Ticket slug for script-enforced max-cycles tracking")
+    parser.add_argument("--max-cycles", type=int, default=5, help="Hard cycle cap when --ticket-id is set (default: 5)")
+    parser.add_argument("--reset-cycles", action="store_true", help="Reset persisted cycle counter for --ticket-id and exit")
     args = parser.parse_args()
+
+    if args.reset_cycles:
+        if not args.ticket_id:
+            raise SystemExit("--reset-cycles requires --ticket-id")
+        res = track_cycle_budget(args.repo_root, ticket_id=args.ticket_id, max_cycles=args.max_cycles, reset=True)
+        print(json.dumps(res, indent=2))
+        return 0
 
     if args.lock_feature:
         data = lock_feature_spec(args.lock_feature, args.lock_file)
@@ -539,6 +713,15 @@ def main() -> int:
         data = lock_pyramid_plan(args.lock_plan, args.plan_lock_file)
         print(json.dumps({"status": "locked_plan", **data}, indent=2))
         return 0
+
+    allowed_files: List[str] | None = None
+    do_not_touch: List[str] | None = None
+    if args.scope_plan:
+        sp = read_json_file(args.scope_plan) or {}
+        if isinstance(sp.get("allowed_files"), list):
+            allowed_files = [str(x) for x in sp["allowed_files"]]
+        if isinstance(sp.get("do_not_touch"), list):
+            do_not_touch = [str(x) for x in sp["do_not_touch"]]
 
     cfg = load_pipeline_config(args.repo_root / args.config if not args.config.is_absolute() else args.config)
     sln = resolve_default_solution(args.repo_root, cfg)
@@ -565,6 +748,12 @@ def main() -> int:
         full_test_cmd=full_test_cmd,
         require_locks=args.require_locks,
         record_metrics=True,
+        check_harness_integrity=args.check_harness_integrity,
+        allow_harness_edits=args.allow_harness_edits,
+        allowed_files=allowed_files,
+        do_not_touch=do_not_touch,
+        ticket_id=args.ticket_id,
+        max_cycles=args.max_cycles,
     )
     print(json.dumps(report, indent=2))
     return 0 if report["all_green"] else 1

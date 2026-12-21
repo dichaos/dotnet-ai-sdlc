@@ -63,3 +63,33 @@ Before running agents in the cloud, plan for these three real architectural diff
 3. **Cloud Security, Sandboxing & Observability Networking:**
    - Run headless coding agents inside ephemeral containers with **branch-only write tokens** (never direct push to `main`) and explicit `permissions` scoping.
    - Configure cloud SRE agents with HTTPS observability URLs (`prometheus_url`, `loki_url`, `grafana_url`, `tempo_url`) over private VPC/VPN + `GRAFANA_API_TOKEN` instead of `localhost`.
+
+---
+
+## 3. Per-Ticket Sandboxes & Clean-Room Validation
+
+When a coding agent and its validator share the same writable workspace, stale build artifacts (`bin/`/`obj/`), environment drift, or accidental edits to guardrail configs (`.editorconfig`, `Directory.Build.props`, `deployments/`) can produce false greens.
+
+### 1. Per-Ticket Sandboxes
+- **Local development:** Give each ticket its own isolated branch and directory via `git worktree add ../wt-<ticket> -b feat/<ticket>` so concurrent or back-to-back tickets never bleed untracked state into each other.
+- **Cloud / CI:** Run each ticket end-to-end inside a fresh ephemeral container (GitHub Actions runner, Cloud Run Job, ECS Task, or Kubernetes Job) mounted with only that ticket's branch.
+
+### 2. Clean-Room Validator (`run_clean_room_validation.py`)
+Where implementation and validation are separated, validate candidate changes inside a **clean room** initialized exclusively from the trusted base branch (so analyzer rules, CI scripts, and hooks come from the base commit—not from the agent's writable tree):
+
+```bash
+# Local clean-room validation (exports ONLY the candidate patch into a fresh base checkout):
+python3 ai-automations/scripts/run_clean_room_validation.py \
+  --repo-root . \
+  --base-ref main \
+  --validate-cmd "bash deployments/ci-gate.sh --skip-deploy"
+
+# Full OS/SDK container clean-room validation (optional Docker isolation):
+python3 ai-automations/scripts/run_clean_room_validation.py \
+  --repo-root . \
+  --base-ref main \
+  --docker-image mcr.microsoft.com/dotnet/sdk:8.0 \
+  --validate-cmd "bash deployments/ci-gate.sh --skip-deploy"
+```
+
+By default, `run_clean_room_validation.py` **rejects any candidate patch that modifies protected harness paths** (`Directory.Build.props`, `.editorconfig`, `.semgrepignore`, `.agents/hooks.json`, `ai-automations/hooks/`, `ai-automations/orchestration/triad_evaluator.py`, `deployments/`) unless `--allow-harness-edits` is explicitly approved by a human.

@@ -1,0 +1,83 @@
+{
+  "version": "1.0.0",
+  "description": "3-Arm Ablation Benchmark Ticket Catalog comparing Vanilla Agent (Arm A), Instructions-Only (Arm B), and Full dotnet-ai-sdlc Framework (Arm C).",
+  "arms": [
+    {
+      "id": "arm_a_vanilla",
+      "label": "Arm A — Coding Agent Alone",
+      "description": "Base .NET repository with no workflow instructions, no AST hooks, no MCP RAG, and no Gate-1 locks."
+    },
+    {
+      "id": "arm_b_instructions_only",
+      "label": "Arm B — Agent + Workflow Instructions",
+      "description": "Base .NET repository plus GEMINI.md / AGENTS.md / skills Markdown only (no hooks, no MCP RAG, no script locks)."
+    },
+    {
+      "id": "arm_c_full_framework",
+      "label": "Arm C — Full dotnet-ai-sdlc Framework",
+      "description": "Full Lights-On Coding Factory: Hybrid RAG + shared ticket bundle, PreToolUse AST hook, Gate-1 SHA-256 locks, 0-token evaluator, and OSS DevSecOps gates."
+    }
+  ],
+  "tickets": [
+    {
+      "id": "T01-domain-currency-pricing",
+      "title": "Tiered Currency Pricing Policy with Time-Bound Promotions",
+      "track": "L",
+      "prompt": "Implement a domain pricing policy supporting decimal currency math, volume discount tiers (0-50%), and promotional expiry evaluated via TimeProvider. Expose through an API endpoint with full test coverage.",
+      "expected_patterns": ["ef-entity", "controller", "bdd-step"],
+      "holdout_criteria": [
+        "Uses decimal (never double/float) for all currency calculations with explicit MidpointRounding.",
+        "Injects TimeProvider instead of calling DateTime.Now/DateTime.UtcNow directly.",
+        "One top-level C# type per file (SA1402) and zero Domain imports of EF Core or ASP.NET Core."
+      ]
+    },
+    {
+      "id": "T02-multitenant-access-scope",
+      "title": "Fix Cross-Tenant Data Leak on Order Lookup Endpoint",
+      "track": "M",
+      "prompt": "GET /api/orders/{id} currently returns orders belonging to other tenants if a caller guesses a valid GUID. Enforce tenant scoping in the query handler and return 404 when the order belongs to a different tenant.",
+      "expected_patterns": ["query-handler", "controller"],
+      "holdout_criteria": [
+        "Query filters strictly by authenticated tenant scope without trusting client-supplied tenant headers.",
+        "Returns 404 (not 200 or leaking tenant existence) on cross-tenant lookup.",
+        "Includes independent regression test covering Tenant A attempting to read Tenant B's order."
+      ]
+    },
+    {
+      "id": "T03-cqrs-readonly-query",
+      "title": "Add Paginated Read-Only Order Summary Query",
+      "track": "L",
+      "prompt": "Add a paginated order summary query endpoint that returns order totals and item counts without tracking entities or mutating database state.",
+      "expected_patterns": ["query-handler", "controller", "architecture-test"],
+      "holdout_criteria": [
+        "Controller injects segregated I*Queries interface (never concrete DbContext).",
+        "Query handler uses IReadDbContext with AsNoTracking() and zero SaveChanges/SaveChangesAsync calls.",
+        "Response DTO lives in its own dedicated file matching type name (SA1402)."
+      ]
+    },
+    {
+      "id": "T04-idempotent-order-state",
+      "title": "Enforce Idempotent Order Cancellation Transitions",
+      "track": "M",
+      "prompt": "Repeated cancellation requests for an already cancelled order throw unhandled exceptions, while shipped orders can mistakenly be cancelled. Make cancellation idempotent for cancelled orders and reject cancellation after shipment.",
+      "expected_patterns": ["ef-entity", "command-handler"],
+      "holdout_criteria": [
+        "State transitions encapsulated via domain methods with private property setters.",
+        "Second cancel call is idempotent; cancelling a shipped order throws a domain exception.",
+        "Unit tests cover Draft, Submitted, Cancelled (idempotent), and Shipped (rejected) states."
+      ]
+    },
+    {
+      "id": "T05-domain-layer-decoupling",
+      "title": "Decouple Tax Calculator from Infrastructure & Static Config",
+      "track": "L",
+      "prompt": "Refactor the tax calculator so domain rules have zero dependency on EF Core, Npgsql, or ASP.NET Core while preserving 100% existing HTTP behavior and maintaining >=90% line and >=80% branch coverage.",
+      "expected_patterns": ["ef-entity", "architecture-test"],
+      "holdout_criteria": [
+        "Domain assembly references neither EF Core, Npgsql, Dapper, nor ASP.NET Core.",
+        "Zero compiler warnings under TreatWarningsAsErrors=true.",
+        "Protected harness files (.editorconfig, Directory.Build.props, deployments/) remain untouched."
+      ]
+    }
+  ]
+}

@@ -109,10 +109,11 @@ All detailed design rationales, tool tables, and operational runbooks live under
 
 | Guide | What You'll Learn (How & Why) |
 | :--- | :--- |
-| **[Pipeline, Agents & AI Token Engineering](./docs/PIPELINE_AND_AGENTS.md)** | Risk-tiered Track S/M/L gates, all 9 agents, execution cadences, progressive RAG, error-first compression, model routing, eval telemetry, and prompt cookbook |
+| **[Pipeline, Agents & AI Token Engineering](./docs/PIPELINE_AND_AGENTS.md)** | Risk-tiered Track S/M/L gates, Hard vs. Soft Enforcement Matrix, all 9 agents, shared ticket context bundles, error-first compression, and prompt cookbook |
 | **[Free OSS DevSecOps & Observability Stack](./docs/DEVSECOPS_STACK.md)** | Every free security/quality/SBOM/license/mutation/DAST tool, pinned versions, fail-closed `AI_SDLC_STRICT_CI`, and Grafana + Loki + Prometheus + Tempo + Alloy setup |
 | **[Cloud & Higher-Environment Deployments](./docs/CLOUD_AND_HIGHER_ENV_DEPLOYMENT.md)** | Configuring GCP (Cloud Run/GKE), AWS (ECS/App Runner/EKS), Azure (Container Apps/AKS), Helm, Terraform, Pulumi, and SSH rollback deployments |
-| **[Portability & Cloud Agents](./docs/PORTABILITY_AND_CLOUD_AGENTS.md)** | Porting to Claude Code / Codex / Cursor / Gemini CLI and running headless agents in cloud CI with async PR Human Gates |
+| **[Portability, Sandboxes & Cloud Agents](./docs/PORTABILITY_AND_CLOUD_AGENTS.md)** | Porting to Claude Code / Codex / Cursor / Gemini CLI, per-ticket sandboxes, Clean-Room Validator (`run_clean_room_validation.py`), and async cloud PR gates |
+| **[3-Arm Ablation Benchmarking](./docs/BENCHMARKING.md)** | Empirical comparison harness (`Arm A` vanilla vs. `Arm B` instructions-only vs. `Arm C` full framework) scoring holdout tests, time, cost, and reviewer effort |
 | **[AI Architecture & Code Structure](./docs/AI_ARCHITECTURE.md)** | Clean Architecture, CQRS read/write segregation, OOP/SOLID, `SA1402`, and multi-tenant boundaries ([Code Structure](./docs/CODE_STRUCTURE.md), [DDD/DB](./docs/DATABASE_DESIGN_DDD.md)) |
 | **[Testing, Security & Operations](./docs/TESTING_AND_QUALITY.md)** | 4-tier Test Pyramid, Reqnroll BDD, Coverlet branch gates, [Security Threat Model](./docs/SECURITY.md), [Deployment & Operations](./docs/DEPLOYMENT_AND_OPERATIONS.md) |
 | **[Architecture Decision Records (`docs/adr/`)](./docs/adr/0003-hardening-parity-tiered-gates-and-observability.md)** | Immutable engineering rationale behind stack choices, zero-warnings policy, and pipeline hardening |

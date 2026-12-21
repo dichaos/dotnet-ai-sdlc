@@ -14,6 +14,8 @@ Requires ZERO external API keys, vector databases, or cloud services:
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import os
 import re
@@ -767,6 +769,101 @@ def get_feature_context_bundle(
     )
 
 
+def _render_ticket_bundle_markdown(ticket_id: str, bundle: Dict[str, Any]) -> str:
+    lines = [
+        f"# Shared Ticket Context Bundle — `{ticket_id}`",
+        "",
+        f"- **Generated (UTC):** `{bundle.get('generated_at_utc', '')}`",
+        f"- **Summary:** {bundle.get('ticket_summary', '')}",
+        f"- **Budget:** `{bundle.get('budget_chars', 0)}` chars (use `search_hybrid_rag` / `get_chunk` for targeted on-demand follow-ups)",
+        "",
+    ]
+
+    def _append_section(title: str, items: List[Dict[str, Any]]) -> None:
+        lines.append(f"## {title}")
+        if not items:
+            lines.append("_None matched._")
+            lines.append("")
+            return
+        for it in items:
+            cid = it.get("id", "")
+            path = it.get("file", "")
+            heading = it.get("heading", "")
+            snippet = str(it.get("snippet") or it.get("content") or "").strip()
+            lines.append(f"- **`{path}`** (`{heading}` — chunk `{cid}`): {snippet}")
+        lines.append("")
+
+    _append_section("PRD & Specification Hits", list(bundle.get("prd_hits") or []))
+    _append_section("Living Memory (`#ai-pin` / `#ai-ignore` & ADRs)", list(bundle.get("ai_pins_and_rag") or []))
+    _append_section("Relevant Code Symbols", list(bundle.get("code_symbols") or []))
+    _append_section("Existing Test Specs & Suites", list(bundle.get("test_specs_and_suites") or []))
+
+    exemplars = list(bundle.get("exemplars") or [])
+    if exemplars:
+        lines.append("## Canonical Exemplars")
+        for ex in exemplars:
+            lines.append(f"### `{ex.get('pattern_type', '')}` (`{ex.get('canonical_file', 'fallback')}`)")
+            for r in ex.get("rules") or []:
+                lines.append(f"- {r}")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+@mcp.tool()
+def materialize_ticket_context_bundle(
+    ticket_id: str,
+    ticket_summary: str,
+    pattern_types: Optional[List[str]] = None,
+    max_chars: int = 8000,
+) -> str:
+    """Materializes a single shared, read-only ticket context snapshot under `.agents/.cache/tickets/<slug>/`.
+
+    Allows QA, Enricher, Fixer, and parallel agents working the same ticket to share one consistent,
+    token-budgeted context pack while retaining `search_hybrid_rag` / `get_chunk` for on-demand lookups.
+    """
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", ticket_id.strip()).strip("-") or "ticket"
+    raw_bundle = json.loads(
+        get_feature_context_bundle(
+            ticket_summary=ticket_summary,
+            pattern_types=pattern_types,
+            max_chars=max_chars,
+        )
+    )
+    raw_bundle["ticket_id"] = slug
+    raw_bundle["generated_at_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    out_dir = ENGINE.repo_root / ".agents" / ".cache" / "tickets" / slug
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    json_text = json.dumps(raw_bundle, indent=2) + "\n"
+    md_text = _render_ticket_bundle_markdown(slug, raw_bundle)
+    json_path = out_dir / "context-bundle.json"
+    md_path = out_dir / "context-bundle.md"
+    json_path.write_text(json_text, encoding="utf-8")
+    md_path.write_text(md_text, encoding="utf-8")
+
+    digest = hashlib.sha256(json_text.encode("utf-8")).hexdigest()
+    return json.dumps(
+        {
+            "status": "materialized",
+            "ticket_id": slug,
+            "json_path": json_path.relative_to(ENGINE.repo_root).as_posix(),
+            "markdown_path": md_path.relative_to(ENGINE.repo_root).as_posix(),
+            "sha256": digest,
+            "budget_chars": raw_bundle["budget_chars"],
+            "counts": {
+                "prd_hits": len(raw_bundle.get("prd_hits") or []),
+                "ai_pins_and_rag": len(raw_bundle.get("ai_pins_and_rag") or []),
+                "code_symbols": len(raw_bundle.get("code_symbols") or []),
+                "test_specs_and_suites": len(raw_bundle.get("test_specs_and_suites") or []),
+                "exemplars": len(raw_bundle.get("exemplars") or []),
+            },
+        },
+        indent=2,
+    )
+
+
 def _find_first_matching_file(repo_root: Path, patterns: Tuple[str, ...]) -> Optional[Path]:
     for pat in patterns:
         matches = sorted(repo_root.glob(pat))
@@ -989,6 +1086,23 @@ if __name__ == "__main__":
             validate_code_against_guardrails(
                 "src/Api/Controllers/TestController.cs",
                 "using TechTalk.SpecFlow;\npublic class A {}\npublic class B {}",
+            )
+        )
+        sys.exit(0)
+    if "--write-ticket-bundle" in sys.argv:
+        parser = argparse.ArgumentParser(description="Materialize a shared ticket context bundle.")
+        parser.add_argument("--write-ticket-bundle", required=True, dest="ticket_id")
+        parser.add_argument("--summary", required=True, help="Ticket summary/query")
+        parser.add_argument("--patterns", default="", help="Comma-separated exemplar pattern types")
+        parser.add_argument("--max-chars", type=int, default=8000)
+        cli_args = parser.parse_args()
+        patterns = [p.strip() for p in cli_args.patterns.split(",") if p.strip()] or None
+        print(
+            materialize_ticket_context_bundle(
+                ticket_id=cli_args.ticket_id,
+                ticket_summary=cli_args.summary,
+                pattern_types=patterns,
+                max_chars=cli_args.max_chars,
             )
         )
         sys.exit(0)

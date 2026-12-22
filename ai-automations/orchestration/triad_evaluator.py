@@ -488,7 +488,7 @@ def run_evaluation(
     if test_cmd:
         runs = max(1, int(repeat_tests))
         for attempt in range(1, runs + 1):
-            test_res = subprocess.run(shlex.split(test_cmd, posix=(os.name != "nt")), cwd=repo_root, capture_output=True, text=True)
+            test_res = subprocess.run(shlex.split(test_cmd), cwd=repo_root, capture_output=True, text=True)
             report["test_output"] = (test_res.stdout + "\n" + test_res.stderr)[-4000:].strip()
             if test_res.returncode != 0:
                 report["tests_passed"] = False

@@ -96,13 +96,17 @@ def _patch_hooks_json(hooks_path: Path, python_exe: str) -> None:
     raw = hooks_path.read_text(encoding="utf-8-sig")
     data = json.loads(raw)
     serialized = json.dumps(data, indent=2)
-    hook_script = "ai-automations/hooks/pre_write_ast_gate.py"
-    for legacy_cmd in (
-        "python3 ../ai-automations/hooks/pre_write_ast_gate.py",
-        "python3 ai-automations/hooks/pre_write_ast_gate.py",
-    ):
-        if legacy_cmd in serialized and python_exe:
-            serialized = serialized.replace(legacy_cmd, f'"{python_exe}" "{hook_script}"')
+    if python_exe:
+        for hook_script in (
+            "ai-automations/hooks/pre_write_ast_gate.py",
+            "ai-automations/hooks/pre_command_guard.py",
+        ):
+            for legacy_cmd in (
+                f"python3 ../{hook_script}",
+                f"python3 {hook_script}",
+            ):
+                if legacy_cmd in serialized:
+                    serialized = serialized.replace(legacy_cmd, f'"{python_exe}" "{hook_script}"')
     hooks_path.write_text(serialized + "\n", encoding="utf-8")
 
 
@@ -256,9 +260,11 @@ def install_kit(
         _copy_tree(agents_src / "rules", agents_dst / "rules", overwrite=True, copied=copied)
         _copy_file_if_allowed(agents_src / "hooks.json", agents_dst / "hooks.json", force=True, copied=copied)
 
-        # 2. Root agent rules & .NET quality configs (preserved during --upgrade unless --force-configs)
-        for root_name in ("GEMINI.md", "AGENTS.md", ".editorconfig", ".semgrepignore", "Directory.Build.props"):
+        # 2. Root agent rules & .NET/Python quality configs (preserved during --upgrade unless --force-configs)
+        for root_name in ("GEMINI.md", "AGENTS.md", ".editorconfig", ".semgrepignore", "Directory.Build.props", "pyproject.toml"):
             _copy_file_if_allowed(KIT_ROOT / root_name, target / root_name, force=force_configs, copied=copied)
+        if (KIT_ROOT / ".githooks").is_dir():
+            _copy_tree(KIT_ROOT / ".githooks", target / ".githooks", overwrite=(force_configs or upgrade), copied=copied)
 
         # 3. ai-automations/ runtime (framework folders updated on --upgrade; user-owned rag/rules preserved)
         ai_src = KIT_ROOT / "ai-automations"

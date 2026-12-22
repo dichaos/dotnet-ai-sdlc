@@ -26,6 +26,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+ORCH_DIR = Path(__file__).resolve().parent
+if str(ORCH_DIR) not in sys.path:
+    sys.path.insert(0, str(ORCH_DIR))
+
+from ai_sdlc_common import sanitize_untrusted_text  # noqa: E402
+
 
 DEFAULT_STATE_PATH = Path("ai-automations/state/sre-agent-state.json")
 DEFAULT_SNAPSHOT_PATH = Path("ai-automations/state/sre-telemetry-snapshot.json")
@@ -237,6 +243,49 @@ def advance_checkpoint(
     return state
 
 
+def sanitize_loki_streams(streams: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], List[str]]:
+    """Sanitizes untrusted Loki log lines and flags any embedded indirect prompt-injection attempts."""
+    sanitized_streams: List[Dict[str, Any]] = []
+    injection_warnings: List[str] = []
+    for stream in streams:
+        values = stream.get("values") or []
+        clean_values: List[List[str]] = []
+        for pair in values:
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                ts, line = str(pair[0]), str(pair[1])
+                res = sanitize_untrusted_text(line, label="UNTRUSTED_LOKI_LOG", max_chars=1200)
+                if res["injection_detected"]:
+                    injection_warnings.append(
+                        f"Loki prompt-injection markers neutralized ({','.join(res['injection_flags'])})"
+                    )
+                clean_values.append([ts, res["framed"]])
+        sanitized_streams.append({"stream": stream.get("stream", {}), "values": clean_values})
+    return sanitized_streams, injection_warnings
+
+
+def sanitize_grafana_alerts(alerts: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], List[str]]:
+    """Sanitizes untrusted alert annotations/summaries from Grafana Alertmanager."""
+    clean_alerts: List[Dict[str, Any]] = []
+    injection_warnings: List[str] = []
+    for alert in alerts:
+        if not isinstance(alert, dict):
+            continue
+        copy_alert = dict(alert)
+        ann = copy_alert.get("annotations")
+        if isinstance(ann, dict):
+            clean_ann: Dict[str, Any] = {}
+            for k, v in ann.items():
+                res = sanitize_untrusted_text(str(v), label="UNTRUSTED_ALERT_TEXT", max_chars=800)
+                if res["injection_detected"]:
+                    injection_warnings.append(
+                        f"Grafana alert annotation '{k}' prompt-injection neutralized ({','.join(res['injection_flags'])})"
+                    )
+                clean_ann[k] = res["framed"]
+            copy_alert["annotations"] = clean_ann
+        clean_alerts.append(copy_alert)
+    return clean_alerts, injection_warnings
+
+
 def fetch_snapshot(
     state_path: Path,
     snapshot_path: Path,
@@ -256,8 +305,11 @@ def fetch_snapshot(
     duration_sec = max(int((end - start).total_seconds()), 1)
 
     metrics, prom_errors = query_prometheus(prometheus_url, duration_sec)
-    loki_streams, loki_errors = query_loki(loki_url, start, end)
-    grafana_alerts, grafana_errors = query_grafana_alerts(grafana_url)
+    raw_loki_streams, loki_errors = query_loki(loki_url, start, end)
+    raw_grafana_alerts, grafana_errors = query_grafana_alerts(grafana_url)
+    loki_streams, loki_inj = sanitize_loki_streams(raw_loki_streams)
+    grafana_alerts, graf_inj = sanitize_grafana_alerts(raw_grafana_alerts)
+    injection_warnings = loki_inj + graf_inj
     if db_engine == "postgres" and pg_container:
         slow_queries, pg_errors = query_pg_slow_statements(pg_container, pg_user, pg_db, slow_query_ms)
     else:
@@ -276,6 +328,7 @@ def fetch_snapshot(
         "lokiErrorStreams": loki_streams,
         "grafanaAlerts": grafana_alerts,
         "slowQueries": slow_queries,
+        "injectionWarnings": injection_warnings,
         "collectorErrors": prom_errors + loki_errors + grafana_errors + pg_errors,
     }
 

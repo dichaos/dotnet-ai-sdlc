@@ -52,12 +52,17 @@ if [ -n "$SLN_REL" ] && [ -f "$REPO_ROOT/$SLN_REL" ]; then
   dotnet build "$SLN_PATH" --no-restore --configuration Release --nologo -p:TreatWarningsAsErrors=true
 
   echo "[2/4] Running full .NET test suite + XPlat Code Coverage..."
+  # Work around .NET 8 VSTest Linux ARM64 O_DIRECTORY errno 22 bug when using --blame-hang-timeout
+  if [ "$(uname -s)" = "Linux" ] && { [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; }; then
+    export VSTEST_DISABLE_ARTIFACTS_DIRECTORY_VERIFICATION="${VSTEST_DISABLE_ARTIFACTS_DIRECTORY_VERIFICATION:-1}"
+  fi
   dotnet test "$SLN_PATH" \
     --no-build \
     --configuration Release \
     --nologo \
     --collect:"XPlat Code Coverage" \
     --settings "$RUNSETTINGS" \
+    --blame-hang-timeout 60s \
     --results-directory "$REPORT_DIR/coverage" \
     --logger "trx;LogFilePrefix=test-results"
 
@@ -67,13 +72,16 @@ if [ -n "$SLN_REL" ] && [ -f "$REPO_ROOT/$SLN_REL" ]; then
     --output "$REPORT_DIR/coverage-summary.json" \
     --config "$CONFIG_FILE"
 
-  # Differential line coverage on feature branches / PRs when diff-cover and base ref exist
-  FIRST_COV="$(find "$REPORT_DIR/coverage" -name "coverage.cobertura.xml" | head -n 1 || true)"
-  if [ -n "$FIRST_COV" ] && [ -d "$REPO_ROOT/.git" ] && "$PYTHON_BIN" -c "import diff_cover" >/dev/null 2>&1; then
+  # Differential line coverage on feature branches / PRs across ALL Cobertura XML files when diff-cover and base ref exist
+  COV_FILES=()
+  while IFS= read -r cov_file; do
+    [ -n "$cov_file" ] && COV_FILES+=("$cov_file")
+  done < <(find "$REPORT_DIR/coverage" -name "coverage.cobertura.xml" | sort)
+  if [ "${#COV_FILES[@]}" -gt 0 ] && [ -d "$REPO_ROOT/.git" ] && "$PYTHON_BIN" -c "import diff_cover" >/dev/null 2>&1; then
     BASE_REF="${DIFF_COVER_BASE_BRANCH:-origin/main}"
     if git -C "$REPO_ROOT" rev-parse --verify "$BASE_REF" >/dev/null 2>&1; then
-      echo "[3b/4] Checking differential coverage against $BASE_REF (min ${DIFF_COVER_MIN}%)..."
-      "$PYTHON_BIN" -m diff_cover.diff_cover_tool "$FIRST_COV" --compare-branch="$BASE_REF" --fail-under="$DIFF_COVER_MIN"
+      echo "[3b/4] Checking differential coverage across ${#COV_FILES[@]} Cobertura file(s) against $BASE_REF (min ${DIFF_COVER_MIN}%)..."
+      "$PYTHON_BIN" -m diff_cover.diff_cover_tool "${COV_FILES[@]}" --compare-branch="$BASE_REF" --fail-under="$DIFF_COVER_MIN"
     fi
   fi
 else

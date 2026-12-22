@@ -43,11 +43,12 @@ During Gate 2 or PR reviews, writing `#ai-pin: <rule>` or `#ai-ignore: <signatur
 
 | Control | Enforcement Type | Mechanism |
 | :--- | :--- | :--- |
-| **SA1402, Layer Boundaries, Concrete `DbContext`, Read-Only Queries** | **Hard (Script / Hook)** | `pre_write_ast_gate.py` (`PreToolUse` fail-closed) + `triad_evaluator.py` |
-| **Gate-1 `.feature` & 4-Tier Pyramid Immutability (`Unit >= BDD`, No Skips)** | **Hard (Script)** | `triad_evaluator.py --require-locks` (SHA-256 locks + active test counting) |
+| **SA1402, Layer Boundaries, Concrete `DbContext`, Read-Only Queries, Test Smells, `TimeProvider`** | **Hard (Script / Hook)** | `pre_write_ast_gate.py` (`PreToolUse` fail-closed) + `triad_evaluator.py` |
+| **Shell Exfiltration, `--no-verify` Bypass, Protected Harness Shell Edits** | **Hard (Script / Hook)** | `pre_command_guard.py` (`PreToolUse` on `run_command`/`Bash`) |
+| **Gate-1 `.feature` & 4-Tier Pyramid Immutability (`Unit >= BDD`, No Skips)** | **Hard (Script)** | `triad_evaluator.py --require-locks` (SHA-256 locks + active test counting + `--repeat-new-tests`) |
 | **Protected Harness Integrity (`Directory.Build.props`, `.editorconfig`, `deployments/`)** | **Hard (Script)** | `triad_evaluator.py --check-harness-integrity` & `run_clean_room_validation.py` |
-| **Zero Compiler Warnings, Line/Branch Coverage, SAST/SCA/SBOM/Licenses** | **Hard (Compiler / CI)** | `TreatWarningsAsErrors=true`, `check-coverage.py`, `run_local_devsecops.py`, `ci-gate.sh` |
-| **Max-5-Cycles Cap & `allowed_files` / `do_not_touch` Scope** | **Hard (Opt-In CLI) / Soft (Default)** | Hard-enforced when calling `triad_evaluator.py --ticket-id <slug> --scope-plan <plan.json>`; otherwise agent-managed |
+| **Zero Compiler Warnings, Line/Branch Coverage, OpenAPI Diff, IaC/SAST/SCA/SBOM/Licenses** | **Hard (Compiler / CI)** | `TreatWarningsAsErrors=true`, `check-coverage.py`, `run-openapi-diff.py`, `run_local_devsecops.py`, `deployments/ci_gate.py` |
+| **Max-5-Cycles Cap, Duplicate-Failure Thrashing Guard & `allowed_files` Scope** | **Hard (Opt-In CLI) / Soft (Default)** | Hard-enforced via `triad_evaluator.py --ticket-id <slug> --scope-plan <plan.json>` (halts early on 2 identical failure signatures) |
 | **Pausing at Human Gates 0, 1, 2 & Selecting Track S / M / L** | **Soft locally / Hard in Cloud CI** | Agent-managed in interactive desktop chat; hard-enforced via GitHub/GitLab PR labels & branch protection in CI |
 
 ### Why There Is No Custom Dev Orchestrator
@@ -67,9 +68,10 @@ Built to stay fast and affordable on both a **\$200/year Antigravity subscriptio
    - `get_feature_context_bundle(ticket_summary, pattern_types)` replaces 6–10 sequential tool calls with **1 token-budgeted round-trip**.
    - **Shared Ticket Context Snapshot (for Multi-Agent / Parallel Work):** Call `materialize_ticket_context_bundle` (MCP) or `python3 ai-automations/mcp/hybrid_rag_mcp.py --write-ticket-bundle <ticket-id> --summary "<summary>"` once at Stage 0 / Gate 0 to freeze `.agents/.cache/tickets/<slug>/context-bundle.{json,md}`. QA, Enricher, Fixer, and parallel workers all share that exact snapshot while retaining on-demand MCP search for edge cases.
    - **Optional External Integrations:** Ticketing systems (Jira, Linear, GitHub Issues) and notifications (email, Slack) remain strictly optional adapters outside the core kit so zero external accounts or API tokens are required to run locally.
-3. **Error-First Diagnostic Compression (`<=400` Tokens on Retries):** `triad_evaluator.py` parses MSBuild compiler errors (`file(line,col): error CSxxxx`), failed xUnit/Reqnroll assertions, and AST violations into `compact_diagnostics` instead of dumping noisy MSBuild stdout tails.
-4. **0-Token Deterministic Gates + Complexity Routing:** Evaluators and security scanners execute directly via shell (`0` LLM tokens); `flash` handles spec/grounding; `pro` handles complex domain synthesis and Cycle 2+ root-cause fixes; static instructions stay at the top of prompts for high prompt-cache hit rates.
-5. **Local Agent Eval Telemetry:** Every `triad_evaluator.py` run and `pre_write_ast_gate.py` denial appends a lightweight JSONL record to `.agents/.metrics/`. Inspect your factory's health anytime:
+3. **Error-First Diagnostic Compression (`<=400` Tokens) & Thrashing Detection:** `triad_evaluator.py` (backed by `triad_guards.py`) parses MSBuild compiler errors (`file(line,col): error CSxxxx`), failed xUnit/Reqnroll assertions, and AST violations into `compact_diagnostics`, and hashes consecutive failures so 2 identical cycles trigger `thrashing_detected: true` and halt wasted token burn immediately.
+4. **Symbol Call-Graph Blast Radius & Living Memory Hygiene:** `rag_graph.py` indexes local C#/TS call & reference edges so `get_symbol_blast_radius` (and auto 1-hop `blast_radius` inside `get_feature_context_bundle`) shows callers/callees before refactoring; `check_living_memory_hygiene.py` audits `docs/decisions/` for stale or conflicting `#ai-pin` rules, and `test_rag_retrieval_eval.py` enforces `recall@5 >= 0.90` on golden queries.
+5. **0-Token Deterministic Gates + Complexity Routing:** Evaluators and security scanners execute directly via shell (`0` LLM tokens); `flash` handles spec/grounding; `pro` handles complex domain synthesis and Cycle 2+ root-cause fixes; static instructions stay at the top of prompts for high prompt-cache hit rates.
+6. **Local Agent Eval Telemetry:** Every `triad_evaluator.py` run and `pre_write_ast_gate.py` / `pre_command_guard.py` denial appends a lightweight JSONL record to `.agents/.metrics/`. Inspect your factory's health anytime:
    ```bash
    python3 ai-automations/scripts/agent_metrics_summary.py --repo-root .
    ```

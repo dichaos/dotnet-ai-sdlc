@@ -16,7 +16,6 @@ during every Triad cycle to verify:
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import glob
 import hashlib
 import json
@@ -38,28 +37,24 @@ from ai_sdlc_common import (  # noqa: E402
     load_devsecops_config,
     read_json_file,
     strip_csharp_comments,
+    validate_devsecops_config,
 )
 from ast_parser import audit_source_guardrails  # noqa: E402
+from triad_guards import (  # noqa: E402
+    PROTECTED_HARNESS_PATHS as PROTECTED_HARNESS_PATHS,
+    collect_all_changed_rel_paths,
+    compute_failure_signature,
+    extract_compact_diagnostics,
+    is_protected_harness_path as is_protected_harness_path,
+    record_cycle_failure_signature,
+    track_cycle_budget,
+    verify_harness_integrity,
+    verify_plan_scope,
+)
 
 DEFAULT_FEATURE_LOCK = Path(".agents/triad-gate1.lock.json")
 DEFAULT_PLAN_LOCK = Path(".agents/triad-gate1-plan.lock.json")
 PYRAMID_TIERS = ("unit", "integration", "architecture", "bdd")
-
-# Harness & guardrail files that a feature-coding agent must NOT silently weaken during a Dev Triad loop
-PROTECTED_HARNESS_PATHS: tuple[str, ...] = (
-    "Directory.Build.props",
-    ".editorconfig",
-    ".semgrepignore",
-    ".agents/hooks.json",
-    "ai-automations/hooks/",
-    "ai-automations/orchestration/triad_evaluator.py",
-    "ai-automations/mcp/ast_parser.py",
-    "deployments/ci-gate.sh",
-    "deployments/ci-gate.ps1",
-    "deployments/static-analysis/",
-    "deployments/security-checks/",
-    "deployments/reports/",
-)
 
 
 def sha256_file(path: Path) -> str:
@@ -311,122 +306,6 @@ def verify_pyramid_implementation(
     return len(violations) == 0, details, violations
 
 
-def collect_all_changed_rel_paths(repo_root: Path) -> List[str]:
-    """Returns all modified/added/untracked repo-relative POSIX paths from git status."""
-    res = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-    )
-    if res.returncode != 0:
-        return []
-    rels: List[str] = []
-    for line in res.stdout.splitlines():
-        if len(line) < 4:
-            continue
-        rel = line[3:].strip().strip('"')
-        if " -> " in rel:
-            rel = rel.split(" -> ")[-1].strip()
-        norm = rel.replace("\\", "/").lstrip("./")
-        if norm:
-            rels.append(norm)
-    return rels
-
-
-def is_protected_harness_path(rel_path: str) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
-    for pat in PROTECTED_HARNESS_PATHS:
-        if pat.endswith("/"):
-            if norm.startswith(pat):
-                return True
-        elif norm == pat:
-            return True
-    return False
-
-
-def verify_harness_integrity(changed_paths: List[str], allow_harness_edits: bool = False) -> List[str]:
-    """Blocks unauthorized coding-agent edits to guardrails, Roslyn configs, or evaluator scripts."""
-    if allow_harness_edits:
-        return []
-    violations: List[str] = []
-    for rel in changed_paths:
-        if is_protected_harness_path(rel):
-            violations.append(
-                f"Harness Integrity Violation: '{rel}' is a protected guardrail/evaluator file and cannot be modified "
-                "during a standard feature Dev Triad (pass --allow-harness-edits only for authorized infra tickets)."
-            )
-    return violations
-
-
-def _matches_any_pattern(rel_path: str, patterns: List[str]) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
-    for raw in patterns:
-        pat = str(raw).replace("\\", "/").lstrip("./").strip()
-        if not pat:
-            continue
-        if pat.endswith("/"):
-            if norm.startswith(pat):
-                return True
-        elif fnmatch.fnmatch(norm, pat) or norm == pat:
-            return True
-    return False
-
-
-def verify_plan_scope(
-    changed_paths: List[str],
-    allowed_files: List[str] | None = None,
-    do_not_touch: List[str] | None = None,
-) -> List[str]:
-    """Hard-enforces Enricher `allowed_files` and `do_not_touch` boundaries against changed paths."""
-    violations: List[str] = []
-    dnt = list(do_not_touch or [])
-    allowed = list(allowed_files or [])
-    for rel in changed_paths:
-        norm = rel.replace("\\", "/").lstrip("./")
-        if norm.startswith(".agents/.") or norm.startswith("deployments/reports/"):
-            continue
-        if dnt and _matches_any_pattern(norm, dnt):
-            violations.append(
-                f"Scope Violation (do_not_touch): '{norm}' is explicitly listed in do_not_touch."
-            )
-        elif allowed and not _matches_any_pattern(norm, allowed):
-            violations.append(
-                f"Scope Violation (allowed_files): '{norm}' is outside the approved Enricher allowed_files list."
-            )
-    return violations
-
-
-def track_cycle_budget(
-    repo_root: Path,
-    ticket_id: str,
-    max_cycles: int = 5,
-    reset: bool = False,
-) -> Dict[str, Any]:
-    """Deterministically persists and enforces the max-cycle escalation cap per ticket."""
-    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", ticket_id.strip()).strip("-") or "default"
-    metrics_dir = repo_root / ".agents" / ".metrics"
-    metrics_dir.mkdir(parents=True, exist_ok=True)
-    state_path = metrics_dir / f"cycles-{slug}.json"
-
-    if reset:
-        state_path.unlink(missing_ok=True)
-        return {"ticket_id": slug, "cycle": 0, "max_cycles": max_cycles, "exceeded": False, "reset": True}
-
-    prev = read_json_file(state_path) or {}
-    next_cycle = int(prev.get("cycle", 0)) + 1
-    exceeded = next_cycle > max_cycles
-    payload = {
-        "ticket_id": slug,
-        "cycle": next_cycle,
-        "max_cycles": max_cycles,
-        "exceeded": exceeded,
-        "updatedAtUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    state_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    return payload
-
-
 def collect_modified_files(repo_root: Path) -> List[Path]:
     """Returns modified/untracked source files from git status."""
     paths: List[Path] = []
@@ -435,69 +314,6 @@ def collect_modified_files(repo_root: Path) -> List[Path]:
         if full.is_file() and full.suffix in (".cs", ".ts", ".tsx"):
             paths.append(full)
     return paths
-
-
-def extract_compact_diagnostics(
-    build_output: str = "",
-    test_output: str = "",
-    full_suite_output: str = "",
-    violations: List[str] | None = None,
-    max_chars: int = 1600,
-) -> Dict[str, Any]:
-    """Error-first diagnostic compressor: extracts root-cause compiler & test failures (<=400 tokens)."""
-    compiler_errors: List[str] = []
-    seen_err: set[str] = set()
-    for line in build_output.splitlines():
-        m = re.search(r"([^\s]+\.(?:cs|csproj)\(\d+,\d+\):\s*error\s+[A-Z0-9]+:.*)", line)
-        if m:
-            entry = m.group(1).strip()
-            if entry not in seen_err:
-                seen_err.add(entry)
-                compiler_errors.append(entry)
-        elif ": error " in line and len(compiler_errors) < 12:
-            entry = line.strip()
-            if entry not in seen_err:
-                seen_err.add(entry)
-                compiler_errors.append(entry)
-
-    failed_tests: List[str] = []
-    seen_tests: set[str] = set()
-    combined_tests = (test_output + "\n" + full_suite_output).splitlines()
-    for idx, line in enumerate(combined_tests):
-        stripped = line.strip()
-        if re.match(r"^(?:Failed|FAIL:?|\[xUnit\.net.*\]\s+.*\s+\[FAIL\])\s+", stripped):
-            snippet_lines = [stripped]
-            for follow in combined_tests[idx + 1 : idx + 6]:
-                fs = follow.strip()
-                if fs.startswith(("Error Message:", "Expected:", "Actual:", "Assert.", "System.")):
-                    snippet_lines.append(fs[:220])
-            block = " | ".join(snippet_lines)
-            if block not in seen_tests:
-                seen_tests.add(block)
-                failed_tests.append(block)
-
-    vlist = list(violations or [])
-    summary_parts: List[str] = []
-    if vlist:
-        summary_parts.append("VIOLATIONS:\n- " + "\n- ".join(vlist[:8]))
-    if compiler_errors:
-        summary_parts.append("COMPILER_ERRORS:\n- " + "\n- ".join(compiler_errors[:8]))
-    if failed_tests:
-        summary_parts.append("FAILED_TESTS:\n- " + "\n- ".join(failed_tests[:8]))
-    if not summary_parts and (build_output or test_output or full_suite_output):
-        fallback = (build_output or test_output or full_suite_output).strip()
-        summary_parts.append(fallback[-800:])
-
-    compact_text = "\n".join(summary_parts)[:max_chars]
-    return {
-        "compiler_error_count": len(compiler_errors),
-        "compiler_errors": compiler_errors[:10],
-        "failed_test_count": len(failed_tests),
-        "failed_tests": failed_tests[:10],
-        "violation_count": len(vlist),
-        "diagnostic_chars": len(compact_text),
-        "summary": compact_text,
-    }
 
 
 def _record_triad_metric(repo_root: Path, report: Dict[str, Any]) -> None:
@@ -542,6 +358,7 @@ def run_evaluation(
     do_not_touch: List[str] | None = None,
     ticket_id: str = "",
     max_cycles: int = 5,
+    repeat_tests: int = 1,
     changed_paths_override: List[str] | None = None,
 ) -> Dict[str, Any]:
     report: Dict[str, Any] = {
@@ -564,12 +381,23 @@ def run_evaluation(
     }
 
     def _finalize() -> Dict[str, Any]:
-        report["compact_diagnostics"] = extract_compact_diagnostics(
+        diag = extract_compact_diagnostics(
             build_output=report["build_output"],
             test_output=report["test_output"],
             full_suite_output=report["full_suite_output"],
             violations=report["violations"],
         )
+        report["compact_diagnostics"] = diag
+        if ticket_id and not report["all_green"] and not report["cycle_budget"].get("exceeded"):
+            sig = str(diag.get("failure_signature") or compute_failure_signature(diag))
+            if sig:
+                updated_cb = record_cycle_failure_signature(repo_root, ticket_id=ticket_id, failure_signature=sig)
+                report["cycle_budget"] = updated_cb
+                if updated_cb.get("thrashing_detected"):
+                    report["violations"].append(
+                        f"Thrashing Detected: Ticket '{updated_cb.get('ticket_id')}' hit identical failure signature '{sig}' "
+                        f"{updated_cb.get('consecutive_same_failures')} consecutive cycles. Switch strategy (re-plan / escalate model or human) instead of repeating."
+                    )
         if record_metrics:
             _record_triad_metric(repo_root, report)
         return report
@@ -656,13 +484,19 @@ def run_evaluation(
             report["build_passed"] = False
             return _finalize()
 
-    # 5. Targeted Feature-level BDD / unit test execution
+    # 5. Targeted Feature-level BDD / unit test execution (supports --repeat-new-tests N flake detection)
     if test_cmd:
-        test_res = subprocess.run(shlex.split(test_cmd), cwd=repo_root, capture_output=True, text=True)
-        report["test_output"] = (test_res.stdout + "\n" + test_res.stderr)[-4000:].strip()
-        if test_res.returncode != 0:
-            report["tests_passed"] = False
-            return _finalize()
+        runs = max(1, int(repeat_tests))
+        for attempt in range(1, runs + 1):
+            test_res = subprocess.run(shlex.split(test_cmd, posix=(os.name != "nt")), cwd=repo_root, capture_output=True, text=True)
+            report["test_output"] = (test_res.stdout + "\n" + test_res.stderr)[-4000:].strip()
+            if test_res.returncode != 0:
+                report["tests_passed"] = False
+                if runs > 1:
+                    report["violations"].append(
+                        f"Flake / Test Failure: targeted tests failed on repeat run {attempt}/{runs}."
+                    )
+                return _finalize()
 
     # 6. Full repository regression test suite
     if full_test_cmd:
@@ -692,8 +526,9 @@ def main() -> int:
     parser.add_argument("--check-harness-integrity", action="store_true", help="Fail if protected guardrail/evaluator files were modified")
     parser.add_argument("--allow-harness-edits", action="store_true", help="Explicitly permit edits to protected harness files")
     parser.add_argument("--scope-plan", type=Path, help="Optional Enricher JSON plan file containing allowed_files / do_not_touch")
-    parser.add_argument("--ticket-id", type=str, default="", help="Ticket slug for script-enforced max-cycles tracking")
+    parser.add_argument("--ticket-id", type=str, default="", help="Ticket slug for script-enforced max-cycles & thrashing detection")
     parser.add_argument("--max-cycles", type=int, default=5, help="Hard cycle cap when --ticket-id is set (default: 5)")
+    parser.add_argument("--repeat-new-tests", type=int, default=1, help="Repeat targeted tests N times to catch flakiness")
     parser.add_argument("--reset-cycles", action="store_true", help="Reset persisted cycle counter for --ticket-id and exit")
     args = parser.parse_args()
 
@@ -724,6 +559,11 @@ def main() -> int:
             do_not_touch = [str(x) for x in sp["do_not_touch"]]
 
     cfg = load_pipeline_config(args.repo_root / args.config if not args.config.is_absolute() else args.config)
+    if cfg:
+        cfg_errors = validate_devsecops_config(cfg)
+        if cfg_errors:
+            print(json.dumps({"all_green": False, "config_errors": cfg_errors}, indent=2))
+            return 2
     sln = resolve_default_solution(args.repo_root, cfg)
     bdd_proj = resolve_default_bdd_project(args.repo_root, cfg)
 
@@ -754,6 +594,7 @@ def main() -> int:
         do_not_touch=do_not_touch,
         ticket_id=args.ticket_id,
         max_cycles=args.max_cycles,
+        repeat_tests=args.repeat_new_tests,
     )
     print(json.dumps(report, indent=2))
     return 0 if report["all_green"] else 1

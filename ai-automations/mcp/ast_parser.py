@@ -14,7 +14,6 @@ Provides sub-12ms UTF-8 byte-safe AST analysis for C# and TypeScript/TSX:
 
 from __future__ import annotations
 
-import json
 import re
 import sys
 from dataclasses import dataclass, field
@@ -300,6 +299,91 @@ def load_guardrail_config(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     return load_devsecops_config(repo_root=repo_root)
 
 
+def _extract_brace_body(code: str, open_brace_idx: int) -> str:
+    depth = 0
+    for idx in range(open_brace_idx, len(code)):
+        ch = code[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return code[open_brace_idx + 1 : idx]
+    return ""
+
+
+def audit_test_smells(norm_path: str, code: str) -> List[str]:
+    """Deterministic 0-token Test-Smell AST Gate blocking hollow/theater and flaky tests."""
+    violations: List[str] = []
+    lower = norm_path.lower()
+    is_test_file = (
+        "/tests/" in f"/{lower}"
+        or ".tests/" in lower
+        or lower.endswith(("tests.cs", "test.cs", ".test.ts", ".test.tsx", ".spec.ts"))
+    )
+    if not is_test_file:
+        return violations
+
+    if lower.endswith(".cs"):
+        uncommented = strip_csharp_comments(code)
+
+        # 1. Tautological assertions
+        if re.search(r"\bAssert\.(?:True\s*\(\s*true\s*\)|False\s*\(\s*false\s*\))", uncommented):
+            violations.append(
+                f"Test Smell Violation in '{norm_path}': Tautological assertion (Assert.True(true)/Assert.False(false)) detected. "
+                "Assert concrete domain output, HTTP status, or state transitions."
+            )
+        if re.search(r'\bAssert\.Equal\s*\(\s*(\d+|"[^"]*")\s*,\s*\1\s*\)', uncommented):
+            violations.append(
+                f"Test Smell Violation in '{norm_path}': Tautological Assert.Equal(literal, same literal) detected."
+            )
+
+        # 2. Swallowed empty catch blocks masking failures
+        if re.search(r"\bcatch\b(?:\s*\([^)]*\))?\s*\{\s*\}", uncommented):
+            violations.append(
+                f"Test Smell Violation in '{norm_path}': Empty swallowed catch block in test file masks failures."
+            )
+
+        # 3. Thread.Sleep flakiness
+        if re.search(r"\bThread\.Sleep\s*\(", uncommented):
+            violations.append(
+                f"Test Smell Violation in '{norm_path}': Thread.Sleep(...) introduces flaky timing tests. "
+                "Use TimeProvider or deterministic async synchronization."
+            )
+
+        # 4. Assertionless [Fact] / [Theory] test methods
+        assert_re = re.compile(
+            r"\b(?:Assert\.|\.Should\b|\.Verify(?:All|NoOtherCalls)?\s*\(|Throws(?:Async)?\s*[<(]|EnsureSuccessStatusCode\s*\()",
+        )
+        method_re = re.compile(
+            r"\[(?:Fact|Theory)(?:\s*\([^)]*\))?\]\s*(?:\[[^\]]+\]\s*)*(?:public|internal|private)?\s*(?:static\s+)?(?:async\s+)?[\w<>.,\s]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:=>|\{)",
+        )
+        for m in method_re.finditer(uncommented):
+            method_name = m.group(1)
+            tok = uncommented[m.end() - 1]
+            if tok == "{":
+                body = _extract_brace_body(uncommented, m.end() - 1)
+            else:
+                semi = uncommented.find(";", m.end())
+                body = uncommented[m.end() : semi if semi != -1 else len(uncommented)]
+            if not assert_re.search(body):
+                violations.append(
+                    f"Test Smell Violation in '{norm_path}': Test method '{method_name}' contains no assertions (assertionless test)."
+                )
+    elif lower.endswith((".ts", ".tsx")):
+        uncommented = re.sub(r"/\*[\s\S]*?\*/|//[^\r\n]*", " ", code)
+        if re.search(r"\bexpect\s*\(\s*true\s*\)\s*\.toBe\s*\(\s*true\s*\)", uncommented):
+            violations.append(
+                f"Test Smell Violation in '{norm_path}': Tautological expect(true).toBe(true) detected."
+            )
+        if re.search(r"\bcatch\b(?:\s*\([^)]*\))?\s*\{\s*\}", uncommented):
+            violations.append(
+                f"Test Smell Violation in '{norm_path}': Empty swallowed catch block in test file masks failures."
+            )
+
+    return violations
+
+
 def audit_source_guardrails(
     file_path: str,
     code: str,
@@ -324,7 +408,7 @@ def audit_source_guardrails(
         )
 
     is_test_or_migration = any(
-        seg in norm_path.lower() for seg in ("/tests/", ".tests/", "/migrations/", ".test.", ".spec.")
+        seg in f"/{norm_path.lower()}" for seg in ("/tests/", ".tests/", "/migrations/", ".test.", ".spec.")
     )
 
     if norm_path.endswith(".cs") and not norm_path.endswith((".feature.cs", ".g.cs", ".Designer.cs")):
@@ -418,6 +502,17 @@ def audit_source_guardrails(
                         f"CQRS Read/Write Violation in '{norm_path}': Query handlers and *Queries classes must be strictly read-only. "
                         "Move mutations into a dedicated command handler."
                     )
+            if (
+                cfg.get("enforce_time_provider", True)
+                and ("/Domain/" in f"/{norm_path}" or ".Domain/" in norm_path)
+                and re.search(r"\bDateTime(?:Offset)?\.(?:Utc)?Now\b", uncommented)
+            ):
+                violations.append(
+                    f"Determinism Violation in '{norm_path}': Avoid DateTime.Now/UtcNow directly in Domain code. "
+                    "Inject TimeProvider for deterministic unit and BDD time-window testing."
+                )
+        else:
+            violations.extend(audit_test_smells(norm_path, code))
 
     elif norm_path.endswith((".ts", ".tsx")) and not norm_path.endswith(".d.ts"):
         if require_tree_sitter and not HAS_TREE_SITTER:
@@ -456,6 +551,8 @@ def audit_source_guardrails(
                 f"Modularity Violation in '{norm_path}': Found {len(top_types)} top-level type declarations ({names}). "
                 f"Keep TypeScript modules focused (<= {max_ts_types} top-level types per file)."
             )
+        elif is_test_or_migration:
+            violations.extend(audit_test_smells(norm_path, code))
 
     return {
         "target_path": norm_path,

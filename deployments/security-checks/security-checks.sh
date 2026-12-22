@@ -46,6 +46,11 @@ if [ -f "$DEP_SCRIPT" ]; then
   "$PYTHON_BIN" "$DEP_SCRIPT" --repo-root "$REPO_ROOT" --output-dir "$REPORT_DIR" || true
 fi
 
+echo "[4b/6] Running OpenAPI Breaking-Change Contract Gate (if baseline exists)..."
+if [ -f "$SCRIPT_DIR/run-openapi-diff.py" ]; then
+  "$PYTHON_BIN" "$SCRIPT_DIR/run-openapi-diff.py" --repo-root "$REPO_ROOT" --output-dir "$REPORT_DIR"
+fi
+
 echo "[5/6] Running SAST (Semgrep / Pinned Docker / Opengrep with OWASP + SOLID + Architecture Rules)..."
 SOLID_RULES="$REPO_ROOT/deployments/static-analysis/csharp-solid-rules.yml"
 CUSTOM_RULES="$REPO_ROOT/ai-automations/rules/custom-architecture.yml"

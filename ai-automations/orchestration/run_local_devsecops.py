@@ -336,7 +336,13 @@ def run_diff_coverage(
     compare_branch: str = "main",
     min_percent: int = 90,
 ) -> Dict[str, Any]:
-    if not coverage_xml.is_file():
+    xml_targets: List[str] = []
+    if coverage_xml.is_dir():
+        xml_targets = [str(p) for p in sorted(coverage_xml.rglob("coverage.cobertura.xml"))]
+    elif coverage_xml.is_file():
+        xml_targets = [str(coverage_xml)]
+
+    if not xml_targets:
         return {
             "passed": False,
             "error": f"Coverage XML not found at '{coverage_xml}'. Run your test suite with Cobertura coverage first.",
@@ -346,7 +352,7 @@ def run_diff_coverage(
         sys.executable,
         "-m",
         "diff_cover.diff_cover_tool",
-        str(coverage_xml),
+        *xml_targets,
         "--compare-branch",
         compare_branch,
         "--fail-under",
@@ -356,6 +362,7 @@ def run_diff_coverage(
     return {
         "passed": res.returncode == 0,
         "min_percent": min_percent,
+        "coverage_files": len(xml_targets),
         "output": (res.stdout + "\n" + res.stderr)[-1500:].strip(),
     }
 

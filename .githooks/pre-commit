@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Pre-commit secret-scanning hook (Gitleaks staged diff).
+# Enable once per clone via: git config core.hooksPath .githooks
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --redact --verbose
+else
+  echo "[WARN] gitleaks not installed locally; secrets will still be scanned in CI Stage 2." >&2
+fi

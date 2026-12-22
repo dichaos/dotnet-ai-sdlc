@@ -60,6 +60,13 @@ if (Test-Path $DepScript) {
     # Non-blocking advisory audit (matches security-checks.sh)
 }
 
+$OpenApiDiffScript = Join-Path $ScriptDir "run-openapi-diff.py"
+if (Test-Path $OpenApiDiffScript) {
+    Write-Host "[4b/6] Running OpenAPI Breaking-Change Contract Gate (if baseline exists)..."
+    & $PythonExe $OpenApiDiffScript --repo-root $RepoRoot --output-dir $ReportDir
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
 Write-Host "[5/6] Running SAST (Semgrep / Pinned Docker / Opengrep with OWASP + SOLID + Architecture Rules)..."
 $SastOut = Join-Path $ReportDir "semgrep-report.json"
 $SolidRules = Join-Path $RepoRoot "deployments\static-analysis\csharp-solid-rules.yml"

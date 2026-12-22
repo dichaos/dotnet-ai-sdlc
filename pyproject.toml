@@ -1,0 +1,17 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 140
+extend-exclude = [".venv", "venv", "node_modules", "bin", "obj", "deployments/reports"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = [
+  "E402", # sys.path bootstrap before local module imports in standalone scripts
+  "E501", # long HTML templates, regex patterns, and inline SQL/LogQL queries
+]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = false

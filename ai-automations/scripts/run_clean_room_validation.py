@@ -27,7 +27,8 @@ ORCH_DIR = Path(__file__).resolve().parents[1] / "orchestration"
 if str(ORCH_DIR) not in sys.path:
     sys.path.insert(0, str(ORCH_DIR))
 
-from triad_evaluator import is_protected_harness_path  # noqa: E402
+from ai_sdlc_common import HARDENED_DOCKER_FLAGS  # noqa: E402
+from triad_guards import is_protected_harness_path  # noqa: E402
 
 
 def _git(args: List[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -166,6 +167,7 @@ def run_clean_room_validation(
                 "docker",
                 "run",
                 "--rm",
+                *HARDENED_DOCKER_FLAGS,
                 "-v",
                 f"{sandbox}:/work",
                 "-w",

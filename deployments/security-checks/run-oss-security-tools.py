@@ -29,7 +29,7 @@ ORCH_DIR = Path(__file__).resolve().parents[2] / "ai-automations" / "orchestrati
 if str(ORCH_DIR) not in sys.path:
     sys.path.insert(0, str(ORCH_DIR))
 
-from ai_sdlc_common import PINNED_IMAGES, is_ci_strict, load_devsecops_config  # noqa: E402
+from ai_sdlc_common import HARDENED_DOCKER_FLAGS, PINNED_IMAGES, is_ci_strict, load_devsecops_config  # noqa: E402
 
 
 def parse_gitleaks_json(raw: str) -> Dict[str, Any]:
@@ -205,6 +205,89 @@ def parse_nuclei_jsonl(raw: str) -> Dict[str, Any]:
     }
 
 
+def parse_trivy_iac_json(raw: str, blocking_severities: tuple[str, ...] = ("CRITICAL", "HIGH")) -> Dict[str, Any]:
+    findings: List[Dict[str, Any]] = []
+    text = raw.strip()
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+            for res in data.get("Results", []) or []:
+                target = res.get("Target", "")
+                for mis in res.get("Misconfigurations", []) or []:
+                    if str(mis.get("Status", "FAIL")).upper() == "PASS":
+                        continue
+                    findings.append(
+                        {
+                            "id": mis.get("ID", ""),
+                            "title": mis.get("Title", ""),
+                            "severity": str(mis.get("Severity", "UNKNOWN")).upper(),
+                            "target": target,
+                        }
+                    )
+        except json.JSONDecodeError:
+            pass
+    blocking = [f for f in findings if f["severity"] in blocking_severities]
+    return {
+        "tool": "Trivy IaC/Dockerfile",
+        "skipped": False,
+        "passed": len(blocking) == 0,
+        "finding_count": len(findings),
+        "blocking_count": len(blocking),
+        "findings": findings[:25],
+    }
+
+
+def run_trivy_iac(repo_root: Path, use_docker: bool = False, strict_ci: bool = False) -> Dict[str, Any]:
+    """Scans Dockerfiles, docker-compose files, Helm charts, and Terraform via Trivy config."""
+    iac_candidates = [
+        p
+        for pat in ("Dockerfile*", "**/Dockerfile*", "docker-compose*.yml", "**/*.tf")
+        for p in repo_root.glob(pat)
+        if p.is_file() and ".git" not in p.parts and "node_modules" not in p.parts
+    ]
+    if not iac_candidates:
+        return _skipped("Trivy IaC/Dockerfile", "no Dockerfile/Compose/Terraform targets found")
+
+    trivy_bin = shutil.which("trivy")
+    docker_bin = shutil.which("docker")
+    if trivy_bin:
+        res = subprocess.run(
+            [trivy_bin, "config", "--format", "json", "--quiet", str(repo_root)],
+            capture_output=True,
+            text=True,
+        )
+        rep = parse_trivy_iac_json(res.stdout)
+        rep["engine"] = "native"
+        if res.returncode != 0 or not res.stdout.strip().startswith("{"):
+            return _mark_execution_error(rep, res.returncode, res.stderr)
+        return rep
+    if use_docker and docker_bin:
+        res = subprocess.run(
+            [
+                docker_bin,
+                "run",
+                "--rm",
+                *HARDENED_DOCKER_FLAGS,
+                "-v",
+                f"{repo_root.resolve()}:/src:ro",
+                PINNED_IMAGES["trivy"],
+                "config",
+                "--format",
+                "json",
+                "--quiet",
+                "/src",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        rep = parse_trivy_iac_json(res.stdout)
+        rep["engine"] = "docker"
+        if res.returncode != 0 or not res.stdout.strip().startswith("{"):
+            return _mark_execution_error(rep, res.returncode, res.stderr)
+        return rep
+    return _skipped("Trivy IaC/Dockerfile", "trivy not installed", strict_missing=strict_ci)
+
+
 def _skipped(tool_name: str, reason: str, strict_missing: bool = False) -> Dict[str, Any]:
     if strict_missing:
         return {
@@ -244,7 +327,7 @@ def run_gitleaks(repo_root: Path, use_docker: bool = False, strict_ci: bool = Fa
         if not is_git:
             docker_args.append("--no-git")
         res = subprocess.run(
-            [docker_bin, "run", "--rm", "-v", f"{repo_root.resolve()}:/src:ro", PINNED_IMAGES["gitleaks"], *docker_args],
+            [docker_bin, "run", "--rm", "--network=none", *HARDENED_DOCKER_FLAGS, "-v", f"{repo_root.resolve()}:/src:ro", PINNED_IMAGES["gitleaks"], *docker_args],
             capture_output=True,
             text=True,
         )
@@ -291,7 +374,7 @@ def run_osv_scanner(repo_root: Path, use_docker: bool = False, strict_ci: bool =
         return rep
     if use_docker and docker_bin:
         res = subprocess.run(
-            [docker_bin, "run", "--rm", "-v", f"{repo_root.resolve()}:/src:ro", PINNED_IMAGES["osv_scanner"], "scan", "--format=json", "-r", "/src"],
+            [docker_bin, "run", "--rm", *HARDENED_DOCKER_FLAGS, "-v", f"{repo_root.resolve()}:/src:ro", PINNED_IMAGES["osv_scanner"], "scan", "--format=json", "-r", "/src"],
             capture_output=True,
             text=True,
         )
@@ -323,7 +406,7 @@ def run_syft_and_grype(
             sbom_summary = _mark_execution_error(sbom_summary, res.returncode, res.stderr)
     elif use_docker and docker_bin:
         res = subprocess.run(
-            [docker_bin, "run", "--rm", "-v", f"{repo_root.resolve()}:/src:ro", PINNED_IMAGES["syft"], "/src", "-o", "cyclonedx-json"],
+            [docker_bin, "run", "--rm", *HARDENED_DOCKER_FLAGS, "-v", f"{repo_root.resolve()}:/src:ro", PINNED_IMAGES["syft"], "/src", "-o", "cyclonedx-json"],
             capture_output=True,
             text=True,
         )
@@ -350,6 +433,7 @@ def run_syft_and_grype(
                 docker_bin,
                 "run",
                 "--rm",
+                *HARDENED_DOCKER_FLAGS,
                 "-v",
                 f"{repo_root.resolve()}:/src:ro",
                 "-v",
@@ -385,7 +469,7 @@ def run_nuclei(target_url: str, enabled: bool = False, use_docker: bool = False)
         return rep
     if use_docker and docker_bin:
         res = subprocess.run(
-            [docker_bin, "run", "--rm", PINNED_IMAGES["nuclei"], "-u", target_url, "-jsonl", "-silent"],
+            [docker_bin, "run", "--rm", *HARDENED_DOCKER_FLAGS, PINNED_IMAGES["nuclei"], "-u", target_url, "-jsonl", "-silent"],
             capture_output=True,
             text=True,
         )
@@ -394,6 +478,72 @@ def run_nuclei(target_url: str, enabled: bool = False, use_docker: bool = False)
             return _mark_execution_error(rep, res.returncode, res.stderr)
         return rep
     return _skipped("Nuclei", "nuclei not installed")
+
+
+def write_unified_sarif(
+    output_dir: Path,
+    gitleaks_rep: Dict[str, Any],
+    grype_rep: Dict[str, Any],
+    iac_rep: Dict[str, Any],
+) -> Path:
+    """Emits a SARIF 2.1.0 report for GitHub Code Scanning / Security tab ingestion."""
+    results: List[Dict[str, Any]] = []
+    for f in gitleaks_rep.get("findings") or []:
+        results.append(
+            {
+                "ruleId": f"gitleaks/{f.get('rule', 'secret')}",
+                "level": "error",
+                "message": {"text": f.get("description") or f"Secret detected by Gitleaks ({f.get('rule')})"},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": str(f.get("file") or "unknown")},
+                            "region": {"startLine": max(1, int(f.get("line") or 1))},
+                        }
+                    }
+                ],
+            }
+        )
+    for m in grype_rep.get("matches") or []:
+        sev = str(m.get("severity", "MEDIUM")).upper()
+        results.append(
+            {
+                "ruleId": f"grype/{m.get('id', 'CVE')}",
+                "level": "error" if sev in ("CRITICAL", "HIGH") else "warning",
+                "message": {"text": f"{m.get('id')} ({sev}) in {m.get('package')}@{m.get('version')}"},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": "deployments/reports/sbom.cdx.json"}}}],
+            }
+        )
+    for item in iac_rep.get("findings") or []:
+        sev = str(item.get("severity", "MEDIUM")).upper()
+        results.append(
+            {
+                "ruleId": f"trivy-iac/{item.get('id', 'MISCONFIG')}",
+                "level": "error" if sev in ("CRITICAL", "HIGH") else "warning",
+                "message": {"text": f"{item.get('id')} ({sev}): {item.get('title')}"},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": str(item.get("target") or "Dockerfile")}}}],
+            }
+        )
+
+    sarif = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "dotnet-ai-sdlc-oss-security",
+                        "informationUri": "https://github.com/dichaos/dotnet-ai-sdlc",
+                        "rules": [],
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+    sarif_path = output_dir / "security-findings.sarif"
+    sarif_path.write_text(json.dumps(sarif, indent=2), encoding="utf-8")
+    return sarif_path
 
 
 def run_all_oss_tools(
@@ -419,6 +569,11 @@ def run_all_oss_tools(
         sbom_rep = _skipped("Anchore Syft (CycloneDX SBOM)", "disabled")
         grype_rep = _skipped("Anchore Grype", "disabled")
     nuclei_rep = run_nuclei(target_url, enabled=bool(oss_cfg.get("enable_nuclei", False)), use_docker=eff_docker)
+    iac_rep = (
+        run_trivy_iac(repo_root, use_docker=eff_docker, strict_ci=False)
+        if oss_cfg.get("enable_trivy_iac", True)
+        else _skipped("Trivy IaC/Dockerfile", "disabled")
+    )
 
     (output_dir / "gitleaks-report.json").write_text(json.dumps(gitleaks_rep, indent=2), encoding="utf-8")
     (output_dir / "devskim-report.json").write_text(json.dumps(devskim_rep, indent=2), encoding="utf-8")
@@ -426,18 +581,22 @@ def run_all_oss_tools(
     (output_dir / "sbom-summary.json").write_text(json.dumps(sbom_rep, indent=2), encoding="utf-8")
     (output_dir / "grype-report.json").write_text(json.dumps(grype_rep, indent=2), encoding="utf-8")
     (output_dir / "nuclei-report.json").write_text(json.dumps(nuclei_rep, indent=2), encoding="utf-8")
+    (output_dir / "iac-report.json").write_text(json.dumps(iac_rep, indent=2), encoding="utf-8")
+    sarif_path = write_unified_sarif(output_dir, gitleaks_rep, grype_rep, iac_rep)
 
-    sections = (gitleaks_rep, devskim_rep, osv_rep, sbom_rep, grype_rep, nuclei_rep)
+    sections = (gitleaks_rep, devskim_rep, osv_rep, sbom_rep, grype_rep, nuclei_rep, iac_rep)
     passed = all(s.get("passed", True) for s in sections)
     return {
         "passed": passed,
         "strict_ci": eff_strict,
+        "sarif_path": sarif_path.as_posix(),
         "gitleaks": gitleaks_rep,
         "devskim": devskim_rep,
         "osv_scanner": osv_rep,
         "syft_sbom": sbom_rep,
         "grype": grype_rep,
         "nuclei": nuclei_rep,
+        "trivy_iac": iac_rep,
     }
 
 

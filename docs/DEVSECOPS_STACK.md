@@ -8,11 +8,16 @@ Every security, quality, and compliance tool in `dotnet-ai-sdlc` is **free open-
 
 | Stage / Pillar | Free OSS Tooling | License | Report Artifact in `release-report.html` | Why It Is Here |
 | :--- | :--- | :--- | :--- | :--- |
-| **Pre-Write AST Guard** | Tree-Sitter (`pre_write_ast_gate.py`) | MIT | Blocks bad edits before disk write | Sub-12ms `SA1402`, layer boundaries, CQRS & DIP enforcement (Antigravity + Claude Code schemas) |
+| **Pre-Write AST & Test-Smell Guard** | Tree-Sitter (`pre_write_ast_gate.py` + `ast_parser.py`) | MIT | Blocks bad edits before disk write | Sub-12ms `SA1402`, layer boundaries, CQRS, Domain `TimeProvider`, and test-smell gate (blocks tautological/assertionless tests, swallowed `catch {}`, `Thread.Sleep`) |
+| **Pre-Command Shell Guard** | `pre_command_guard.py` (`PreToolUse`) | MIT | Blocks unsafe shell bypasses | Intercepts `run_command`/`Bash` to block `curl \| sh`, `--no-verify`, `.env`/SSH key reads, and shell mutation of protected harness files |
 | **SAST (OWASP + SOLID)** | **Semgrep** (`1.189.0`) / **Opengrep** | LGPL | `semgrep-report.json` | Full `p/owasp-top-ten` + `p/security-audit` + `csharp-solid-rules.yml` + `custom-architecture.yml` parity |
 | **SAST (C# Native)** | **Microsoft DevSkim** | MIT | `devskim-report.json` | C#-specific crypto/injection SARIF analysis |
-| **Secrets Scanning** | **Gitleaks** (`v8.30.1`) | MIT | `gitleaks-report.json` | Repo + Git history credential leak gate (fails on any finding) |
-| **.NET Quality & Arch** | **Roslyn** + **NetArchTest.Rules** | MIT | `Directory.Build.props` + `.trx` | `TreatWarningsAsErrors=true`, active `CA1001`/`CA1501`/`CA1502`/`CA1506`, `RestorePackagesWithLockFile=true` |
+| **Secrets Scanning** | **Gitleaks** (`v8.30.1`) + `.githooks/pre-commit` | MIT | `gitleaks-report.json` | Offline (`--network=none`) repo + Git history + local pre-commit credential leak gate |
+| **IaC & Container Config** | **Trivy Config** (`0.60.0`) | Apache-2.0 | `iac-report.json` | Audits Dockerfiles, Compose, K8s, and Terraform for `HIGH/CRITICAL` misconfigurations |
+| **OpenAPI Contract Diff** | `run-openapi-diff.py` (**oasdiff** + Python fallback) | MIT | `openapi-diff-report.json` | Detects breaking REST schema/endpoint removals against baseline OpenAPI specs |
+| **SARIF Code Scanning** | Unified SARIF 2.1.0 emitter | MIT | `security-findings.sarif` | Consolidates Gitleaks, Trivy IaC, OSV, Grype, and DevSkim findings for GitHub Code Scanning (`upload-sarif`) |
+| **.NET Quality, Arch & Flake** | **Roslyn** + **NetArchTest.Rules** + **Testcontainers** | MIT | `Directory.Build.props` + `.trx` | `TreatWarningsAsErrors=true`, `--blame-hang-timeout 60s`, `--repeat-new-tests N` flake check, drop-in `NetArchTest`/`Testcontainers.PostgreSql` templates |
+| **Python Lint & Gate Parity** | **Ruff** (`pyproject.toml`) + unified `deployments/ci_gate.py` | MIT | `ci-gate.sh` / `ci-gate.ps1` | Zero-warning Python gate + single cross-platform CI runner with fail-fast config schema validation |
 | **Coverage** | **Coverlet** + `check-coverage.py` + `diff-cover` | MIT | `coverage-summary.json` | Per-assembly line (`>=90%`) & branch coverage; blocks vacuous empty-assembly passes |
 | **Mutation Testing** | **Stryker.NET** (`--since` PR diff) | Apache-2.0 | `stryker-report.json` | Catches weak assertions by mutating logic and checking surviving mutants |
 | **Native SCA** | `dotnet list --vulnerable` + `npm audit` | MIT | `sca-report.json` | Transitive NuGet & npm `HIGH/CRITICAL` CVE gate (fails closed on network error) |
@@ -25,10 +30,12 @@ Every security, quality, and compliance tool in `dotnet-ai-sdlc` is **free open-
 
 ---
 
-## 2. Fail-Closed Guarantees & Strict CI Mode
+## 2. Fail-Closed Guarantees, Hardened Containers & Strict CI Mode
 
 - **`AI_SDLC_STRICT_CI=true`** (enabled by default in GitHub Actions): Missing mandatory security scanners (`gitleaks`, `osv-scanner`, `syft`, `grype`, `semgrep`) fail the build rather than silently marking `SKIPPED`.
-- **No Silent Scanner Outages:** Subprocess crashes or unreachable advisory APIs fail closed in `run-oss-security-tools.py` and `run-sca-scan.py`.
+- **Hardened Scanner Containers:** Containerized scanners execute with `--cap-drop=ALL --security-opt=no-new-privileges` (plus `--network=none` for offline Gitleaks scans).
+- **Indirect Prompt-Injection Defenses:** `fetch_telemetry.py` sanitizes and wraps Loki logs and Grafana alert descriptions in explicit untrusted delimiters (`<<<UNTRUSTED_LOKI_LOG>>>`), and automated SRE roles are blocked from writing `#ai-pin` / `#ai-ignore` entries into Living Memory.
+- **No Silent Scanner Outages & Fail-Fast Config Validation:** Subprocess crashes, unreachable advisory APIs, and unknown keys/typos in `devsecops.config.json` or `deploy.config.json` fail fast with typo suggestions.
 - **No Zero-Test Vacuous Passes:** `collate-report.py --fail-on-gate` fails if `0` automated tests executed, and `check-coverage.py` fails if all assemblies were excluded.
 - **Live `.NET` Template Smoke Test:** Every push runs `ai-automations/scripts/run_dotnet_template_smoke.py` in GitHub Actions to prove `Directory.Build.props`, `install.py`, Coverlet line+branch coverage, transitive license auditing, and `collate-report.py` pass on a real `.NET` solution.
 

@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Tuple
 
 MCP_DIR = Path(__file__).resolve().parents[1] / "mcp"
 if str(MCP_DIR) not in sys.path:

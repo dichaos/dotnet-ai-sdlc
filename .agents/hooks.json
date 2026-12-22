@@ -13,5 +13,20 @@
         ]
       }
     ]
+  },
+  "command-guard-gatekeeper": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ai-automations/hooks/pre_command_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
   }
 }

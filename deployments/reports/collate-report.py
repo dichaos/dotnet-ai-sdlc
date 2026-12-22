@@ -131,6 +131,8 @@ def evaluate_release_gate(
     nuclei: Dict[str, Any],
     sbom: Dict[str, Any] | None = None,
     vitest: Dict[str, Any] | None = None,
+    iac: Dict[str, Any] | None = None,
+    openapi_diff: Dict[str, Any] | None = None,
     allow_zero_tests: bool = False,
 ) -> tuple[bool, List[str]]:
     reasons: List[str] = []
@@ -182,6 +184,10 @@ def evaluate_release_gate(
             reasons.append(f"OWASP ZAP High/Medium findings ({len(high_med)})")
     if nuclei and not nuclei.get("skipped", False) and not nuclei.get("passed", True):
         reasons.append(f"Nuclei blocking findings ({nuclei.get('blocking_count', 0)})")
+    if iac and not iac.get("skipped", False) and not iac.get("passed", True):
+        reasons.append(f"Trivy IaC/Dockerfile misconfigurations ({iac.get('blocking_count', 0)} HIGH/CRITICAL)")
+    if openapi_diff and not openapi_diff.get("skipped", False) and not openapi_diff.get("passed", True):
+        reasons.append(f"OpenAPI breaking contract changes ({openapi_diff.get('breaking_count', 0)})")
     return len(reasons) == 0, reasons
 
 
@@ -215,6 +221,8 @@ def collate_release_report(
     sast = _load_json(report_dir / "semgrep-report.json")
     zap = _load_json(report_dir / "zap-report.json") or _load_json(report_dir / "zap-api-report.json")
     nuclei = _load_json(report_dir / "nuclei-report.json")
+    iac = _load_json(report_dir / "iac-report.json")
+    openapi_diff = _load_json(report_dir / "openapi-diff-report.json")
     oxlint = _load_json(report_dir / "oxlint-report.json")
     vitest = _load_json(report_dir / "vitest-results.json")
 
@@ -234,6 +242,8 @@ def collate_release_report(
         nuclei,
         sbom=sbom_sum,
         vitest=vitest,
+        iac=iac,
+        openapi_diff=openapi_diff,
         allow_zero_tests=allow_zero_tests,
     )
     gate_label = "Release Gate: PASSED" if gate_passed else "Release Gate: FAILED"
@@ -288,6 +298,8 @@ def collate_release_report(
         ("Lifecycle & LTS", ".NET EOL & Outdated Auditor", _row_status(deps), _status_text(deps), f"{(deps.get('summary') or {}).get('nuget_outdated_count', 0)} outdated" if deps else "N/A", f"Frameworks: {', '.join(deps.get('target_frameworks', [])) or 'N/A'}"),
         ("DAST (OpenAPI)", "OWASP ZAP", _row_status(zap, ok_override=True if zap and not zap.get("skipped") and not any("ZAP" in r for r in reasons) else None), _status_text(zap, ok_override=True if zap and not zap.get("skipped") and not any("ZAP" in r for r in reasons) else None), str(len(zap.get("site", [])) if zap and not zap.get("skipped") else 0) + " sites", zap.get("reason", str(dev_cfg.get("openapi_url", "")))),
         ("DAST (Surface)", "ProjectDiscovery Nuclei (MIT)", _row_status(nuclei), _status_text(nuclei), f"{nuclei.get('finding_count', 0)} findings" if nuclei and not nuclei.get("skipped") else "N/A", nuclei.get("reason", "HTTP template security probes")),
+        ("IaC / Dockerfile", "Trivy Config (Apache-2.0)", _row_status(iac), _status_text(iac), f"{iac.get('blocking_count', 0)} HIGH/CRIT" if iac and not iac.get("skipped") else "N/A", iac.get("error") or iac.get("reason", "Dockerfile, Compose, Helm & Terraform scan")),
+        ("API Contract Diff", "OpenAPI Breaking-Change Gate", _row_status(openapi_diff), _status_text(openapi_diff), f"{openapi_diff.get('breaking_count', 0)} breaking" if openapi_diff and not openapi_diff.get("skipped") else "N/A", openapi_diff.get("reason", "oasdiff / built-in OpenAPI 3 breaking-change check")),
         ("Frontend Lint", "Oxlint (--deny-warnings)", _row_status(oxlint) if oxlint else _badge(None), _status_text(oxlint) if oxlint else "N/A", "Checked" if oxlint else "No SPA", "Runs automatically when frontend_path is set"),
     ]
     matrix_html = "".join(

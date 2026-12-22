@@ -1,0 +1,74 @@
+// Drop-in NetArchTest.Rules Architecture Test Template for .NET AI-SDLC
+// Add NuGet packages: xunit, NetArchTest.Rules
+// Rename to ArchitectureTests.cs inside tests/<YourApp>.Architecture.Tests/
+
+using System.Linq;
+using System.Reflection;
+using NetArchTest.Rules;
+using Xunit;
+
+namespace YourApp.Architecture.Tests;
+
+public sealed class ArchitectureTests
+{
+    private static readonly Assembly DomainAssembly = typeof(ArchitectureTests).Assembly; // Replace with typeof(YourDomainEntity).Assembly
+    private static readonly Assembly ApiAssembly = typeof(ArchitectureTests).Assembly;    // Replace with typeof(Program).Assembly
+
+    [Fact]
+    public void Domain_MustNotDependOn_EfCore_AspNetCore_Or_RawSql()
+    {
+        var result = Types.InAssembly(DomainAssembly)
+            .ShouldNot()
+            .HaveDependencyOnAny(
+                "Microsoft.EntityFrameworkCore",
+                "Microsoft.AspNetCore",
+                "Dapper",
+                "Npgsql",
+                "Microsoft.Data.SqlClient")
+            .GetResult();
+
+        Assert.True(
+            result.IsSuccessful,
+            "Domain layer violated isolation: " + string.Join(", ", result.FailingTypeNames ?? []));
+    }
+
+    [Fact]
+    public void Controllers_MustNotInject_Concrete_DbContext()
+    {
+        var controllers = Types.InAssembly(ApiAssembly)
+            .That()
+            .ResideInNamespaceContaining("Controllers")
+            .GetTypes();
+
+        foreach (var ctrl in controllers)
+        {
+            var badParam = ctrl.GetConstructors()
+                .SelectMany(c => c.GetParameters())
+                .FirstOrDefault(p => !p.ParameterType.IsInterface && p.ParameterType.Name.EndsWith("DbContext"));
+
+            Assert.True(
+                badParam is null,
+                $"Controller '{ctrl.Name}' injects concrete DbContext '{badParam?.ParameterType.Name}'. Inject I*Queries instead.");
+        }
+    }
+
+    [Fact]
+    public void QueryHandlers_MustNotInject_WriteDbContext()
+    {
+        var handlers = Types.InAssembly(ApiAssembly)
+            .That()
+            .HaveNameEndingWith("QueryHandler")
+            .GetTypes();
+
+        foreach (var handler in handlers)
+        {
+            var badParam = handler.GetConstructors()
+                .SelectMany(c => c.GetParameters())
+                .FirstOrDefault(p => p.ParameterType.Name.Contains("WriteDbContext"));
+
+            Assert.True(
+                badParam is null,
+                $"Read-only query handler '{handler.Name}' must not inject '{badParam?.ParameterType.Name}'.");
+        }
+    }
+}

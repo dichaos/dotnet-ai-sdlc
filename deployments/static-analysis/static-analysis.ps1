@@ -56,6 +56,7 @@ if ($SlnRel -and (Test-Path (Join-Path $RepoRoot $SlnRel))) {
         --nologo `
         --collect:"XPlat Code Coverage" `
         --settings (Join-Path $ScriptDir "coverlet.runsettings") `
+        --blame-hang-timeout 60s `
         --results-directory (Join-Path $ReportDir "coverage") `
         --logger "trx;LogFilePrefix=test-results"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

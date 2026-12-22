@@ -1,0 +1,39 @@
+// Drop-in WebApplicationFactory + Testcontainers.PostgreSql Integration Test Fixture
+// Add NuGet packages: Microsoft.AspNetCore.Mvc.Testing, Testcontainers.PostgreSql, xunit
+// Rename to ApiIntegrationTestFixture.cs inside tests/<YourApp>.Integration.Tests/
+
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Testcontainers.PostgreSql;
+using Xunit;
+
+namespace YourApp.Integration.Tests;
+
+public sealed class ApiIntegrationTestFixture<TProgram> : WebApplicationFactory<TProgram>, IAsyncLifetime
+    where TProgram : class
+{
+    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder()
+        .WithImage("postgres:17-alpine")
+        .WithDatabase("testdb")
+        .WithUsername("testuser")
+        .WithPassword("testpass")
+        .Build();
+
+    public string ConnectionString => _postgres.GetConnectionString();
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.ConfigureAppConfiguration((_, config) =>
+        {
+            config.AddInMemoryCollection([
+                new("ConnectionStrings:DefaultConnection", ConnectionString),
+            ]);
+        });
+    }
+
+    public Task InitializeAsync() => _postgres.StartAsync();
+
+    public new Task DisposeAsync() => _postgres.DisposeAsync().AsTask();
+}

@@ -42,8 +42,10 @@ except ImportError:
 
 try:
     from ast_parser import AST_ENGINE, HAS_TREE_SITTER, audit_source_guardrails
+    from rag_graph import SymbolEdge, build_symbol_graph, query_symbol_blast_radius
 except ImportError:
     from .ast_parser import AST_ENGINE, HAS_TREE_SITTER, audit_source_guardrails
+    from .rag_graph import SymbolEdge, build_symbol_graph, query_symbol_blast_radius
 
 
 REPO_ROOT = Path(
@@ -87,6 +89,7 @@ class HybridRagEngine:
         self.rag_dir = self.repo_root / "ai-automations" / "rag"
         self.docs_dir = self.repo_root / "docs"
         self.chunks: List[KnowledgeChunk] = []
+        self.symbol_edges: List[SymbolEdge] = []
         self.conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._lock = threading.RLock()
         self.cache_path = self.repo_root / ".agents" / ".cache" / "rag-chunks.json"
@@ -290,6 +293,8 @@ class HybridRagEngine:
                         for c in added
                     ],
                 }
+
+        self.symbol_edges = build_symbol_graph(self.repo_root, PRUNED_DIRS)
 
         self._save_disk_cache(new_cache)
 
@@ -598,6 +603,12 @@ class HybridRagEngine:
         """Backwards-compatible alias for search_hybrid()."""
         return self.search_hybrid(query=query, category=category, top_k=top_k)
 
+    def get_symbol_blast_radius(self, symbol_name: str, limit: int = 25) -> Dict[str, Any]:
+        """Returns 1-hop implementors, DI registrations, and consumers referencing `symbol_name`."""
+        with self._lock:
+            self.refresh_if_changed()
+            return query_symbol_blast_radius(self.symbol_edges, symbol_name, limit=limit)
+
     def record_living_memory(
         self,
         tag_type: str,
@@ -712,6 +723,12 @@ def get_chunk(chunk_id: str) -> str:
 
 
 @mcp.tool()
+def get_symbol_blast_radius(symbol_name: str, limit: int = 25) -> str:
+    """Returns 1-hop symbol call-graph blast radius (implementors, DI bindings, consumers) across C# & TS/TSX."""
+    return json.dumps(ENGINE.get_symbol_blast_radius(symbol_name=symbol_name, limit=limit), indent=2)
+
+
+@mcp.tool()
 def get_feature_context_bundle(
     ticket_summary: str,
     pattern_types: Optional[List[str]] = None,
@@ -755,6 +772,14 @@ def get_feature_context_bundle(
         except json.JSONDecodeError:
             pass
 
+    blast_radius: List[Dict[str, Any]] = []
+    for sym_hit in symbol_hits[:3]:
+        sym_name = Path(str(sym_hit.get("file", ""))).stem
+        if sym_name:
+            br = ENGINE.get_symbol_blast_radius(sym_name, limit=8)
+            if br.get("total_impacted_edges", 0) > 0:
+                blast_radius.append(br)
+
     return json.dumps(
         {
             "ticket_summary": ticket_summary[:240],
@@ -762,6 +787,7 @@ def get_feature_context_bundle(
             "prd_hits": prd_hits,
             "ai_pins_and_rag": pin_hits,
             "code_symbols": symbol_hits,
+            "blast_radius": blast_radius,
             "test_specs_and_suites": test_hits,
             "exemplars": exemplars,
         },
@@ -1000,6 +1026,17 @@ def validate_code_against_guardrails(target_rel_path: str, code_content: str) ->
     return json.dumps(report, indent=2)
 
 
+def _memory_write_blocked_reason() -> str:
+    role = os.environ.get("AI_SDLC_AGENT_ROLE", "").strip().lower()
+    ro = os.environ.get("AI_SDLC_READONLY_MEMORY", "").strip().lower() in ("1", "true", "yes")
+    if ro or role in ("sre", "sre-anomaly", "sre-error-log", "sre-slow-query"):
+        return (
+            "Living Memory writes are blocked for automated/read-only SRE roles to prevent indirect prompt-injection poisoning. "
+            "Record #ai-pin / #ai-ignore decisions only during human-approved Gate 2 or PR review."
+        )
+    return ""
+
+
 @mcp.tool()
 def record_living_memory_decision(
     tag_type: str,
@@ -1015,6 +1052,9 @@ def record_living_memory_decision(
         rule_summary: Single-sentence rule future agents must obey.
         rationale: Detailed engineering explanation for why this rule exists.
     """
+    blocked = _memory_write_blocked_reason()
+    if blocked:
+        return json.dumps({"status": "denied", "error": blocked}, indent=2)
     result = ENGINE.record_living_memory(
         tag_type=tag_type,
         target=target,
@@ -1037,6 +1077,9 @@ def record_rag_decision(
     source_pr: str = "Local Agent Learning",
 ) -> str:
     """Saves a structured error rule or architectural decision into ai-automations/rag/ and rebuilds the live Hybrid RAG index."""
+    blocked = _memory_write_blocked_reason()
+    if blocked:
+        return json.dumps({"status": "denied", "error": blocked}, indent=2)
     rag_dir = ENGINE.rag_dir
     subdir = "errors" if doc_type == "error-ignore" else "decisions"
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")

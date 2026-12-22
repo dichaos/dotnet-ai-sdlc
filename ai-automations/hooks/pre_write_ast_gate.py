@@ -23,10 +23,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 MCP_DIR = Path(__file__).resolve().parents[1] / "mcp"
-if str(MCP_DIR) not in sys.path:
-    sys.path.insert(0, str(MCP_DIR))
+ORCH_DIR = Path(__file__).resolve().parents[1] / "orchestration"
+for _p in (MCP_DIR, ORCH_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
-from ast_parser import audit_source_guardrails
+from ast_parser import audit_source_guardrails  # noqa: E402
+from triad_guards import is_protected_harness_path  # noqa: E402
 
 BANNED_CONFIG_SUFFIXES = ("tailwind.config.js", "postcss.config.js")
 AUDITED_SOURCE_SUFFIXES = (".cs", ".ts", ".tsx")
@@ -102,11 +105,38 @@ def _record_denial_metric(file_path: str, violations: list[str]) -> None:
         pass
 
 
+def _to_repo_relative(file_path: str) -> str:
+    norm = file_path.replace("\\", "/")
+    try:
+        p = Path(file_path)
+        if p.is_absolute():
+            return p.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+    except (OSError, ValueError):
+        pass
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
 def evaluate_hook_payload(payload: dict) -> dict:
     tool_name, args = _normalize_payload(payload)
 
     file_path = str(args.get("Path") or args.get("path") or args.get("file_path") or "")
     norm_lower = file_path.replace("\\", "/").lower()
+
+    if (
+        tool_name in ("write_file", "edit_file")
+        and file_path
+        and os.environ.get("AI_SDLC_ALLOW_HARNESS_EDITS", "").strip().lower() not in ("1", "true", "yes")
+    ):
+        rel_path = _to_repo_relative(file_path)
+        if is_protected_harness_path(rel_path):
+            violation = (
+                f"Protected Harness Violation: direct {tool_name} to guardrail/CI file '{rel_path}' is blocked. "
+                "Set AI_SDLC_ALLOW_HARNESS_EDITS=1 only for human-approved infrastructure tickets."
+            )
+            _record_denial_metric(file_path, [violation])
+            return {"decision": "deny", "reason": f"AST Pre-Write Hook Blocked Save:\n- {violation}"}
 
     is_source = norm_lower.endswith(AUDITED_SOURCE_SUFFIXES)
     is_banned_cfg = norm_lower.endswith(BANNED_CONFIG_SUFFIXES)
